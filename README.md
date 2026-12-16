@@ -49,3 +49,10 @@ cargo run --release
 .\target\release\noema.exe inspect artifacts\sort4.nma
 .\target\release\noema.exe inspect artifacts\is_pow2.nma
 ```
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).
+

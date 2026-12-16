@@ -2,6 +2,8 @@
 name = "noema"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/fcoltro/noema"
 description = "NOEMA: A Post-Human Content-Addressed Binary Graph Language, E-Graph Superoptimizer, Formal Verifier, and Bare-Metal x86-64 Self-Play Compiler"
 
 [profile.release]
