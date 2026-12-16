@@ -16,7 +16,7 @@ Inspired by AlphaZero, **NOEMA** drops human readability inside the implementati
 - **Outside the box (`.nmac` Boundary Contract):** Strict, machine-verifiable input/output semantics and invariants.
 - **Inside the box (`.nma` Binary Graph & `.nmam` Merkle Modules):** Zero keywords, zero variable names, zero parser—content-addressed 128-bit Merkle DAGs with hardened zero-panic decoding, Merkle-hashed AIG CDCL SAT translation validation, E-Graph superoptimization, automatic FMA fusion (`f32`), statically proved zero-bounds-check `ArrayFilter`, GPU-parallel evolutionary synthesis (**2.91 billion prefix programs/sec**), and simultaneous lowering from the **exact same `.nma` graph** to **4 hardware targets**:
   1. **x86-64 / BMI1 / BMI2 / AVX2 / FMA3** (W^X JIT + zero-linker PE32+ `.dll`, COFF `.obj`, ELF64 `.o`, C `.h`, Python SDK)
-  2. **ARM64 / AArch64 + 128-bit NEON SIMD** (real 32-bit AAPCS64 machine code for `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, and 4-wide NEON `ArrayMapF32`; emits Linux ELF64 `EM_AARCH64` `.o` **and** Apple Silicon Mach-O 64-bit `.o` + live `MAP_JIT` execution verified on real `macos-latest` Apple Silicon CI!)
+  2. **ARM64 / AArch64 + 128-bit NEON SIMD** (real 32-bit AAPCS64 machine code for `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, and 4-wide NEON `ArrayMapF32`; emits Linux ELF64 `EM_AARCH64` `.o` **and** Apple Silicon Mach-O 64-bit `.o` + `MAP_JIT` support; live ARM64 + NEON JIT & ELF64 `.o → .so → ctypes` verified on real ARM64 hardware via `ubuntu-24.04-arm` CI!)
   3. **NVIDIA CUDA PTX 7.8 + `cp.async` Tensor Cores (`mma.sync.aligned.m16n8k32`) + 4-bit `W4A8`** (zero CUDA SDK; live via `nvcuda.dll` / `libcuda.so.1`, simultaneous Hybrid CPU+GPU co-execution, **115.8 TOPS INT8**, **74.2 TOPS W4A8**, and a **100% VRAM-resident quantized Llama-style LLM engine running at 2,087–2,236 tok/s!**)
   4. **Cross-Vendor Khronos Vulkan SPIR-V 1.0 (`.spv`)** (portable across AMD, Intel, Apple, NVIDIA; live compute execution via zero-dep `vulkan-1.dll` / `libvulkan.so.1` for fused `ArrayMapF32`, 64-bit workgroup-reduction `ArrayFold`, and universal `GemmI8`)
 - **AI-Native Interfaces:**
@@ -99,7 +99,7 @@ Every benchmark below is verified bit-for-bit against **both Idiomatic Rust and 
 
 - **Alien Identity Discovery:** Given only `(a & !m) | (b & m)`, NOEMA autonomously discovered `(a | m) ^ ((~b) & m)` using BMI1 `ANDN` and formally proved it across all $2^{192}$ inputs via its CDCL SAT solver in `14 ms`.
 - **DreamCoder Vocabulary Evolution:** Mining recurring Merkle subgraphs invents 6 single-byte opcodes (`0x80..0x85`), cutting synthesis candidates on `inverted_blend` by **15.3x** (`25,878` → `1,692`).
-- **Live Python FFI over Zero-Linker PE32+ DLL (`examples/verify_python_ffi.py`):** `380x–469x` faster than pure Python (`filter_sum`, `dot_i8`, `count_json`), and live Mach-O `.o → .dylib → ctypes` verified on real Apple Silicon in CI!
+- **Live Python FFI over Zero-Linker PE32+ DLL (`examples/verify_python_ffi.py`):** `380x–469x` faster than pure Python (`filter_sum`, `dot_i8`, `count_json`), plus live x86-64 & ARM64 ELF64 `.o → .so → ctypes` verified on real hardware in CI!
 
 ---
 

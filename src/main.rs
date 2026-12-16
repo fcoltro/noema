@@ -261,7 +261,7 @@ fn run_demo() {
 
     // 3. Run pure NOEMA W8A8 Quantized Transformer tiny verification natively on ARM64!
     let cfg = TransformerConfig::tiny_test();
-    let _ = run_llm_benchmark(&cfg, 12);
+    let _ = run_llm_benchmark(cfg, 12);
 }
 
 #[cfg(target_arch = "x86_64")]

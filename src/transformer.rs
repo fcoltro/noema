@@ -7,6 +7,7 @@ use crate::gpu_ptx::compile_gemm_i8_tensorcore_ptx;
 use crate::ir::{LoopSchedule, Program};
 use crate::jit::JitCode;
 use crate::verifier::Rng64;
+#[cfg(not(target_arch = "aarch64"))]
 use crate::x86_64::compile_program;
 
 /// Configuration for a pure-NOEMA Quantized `W8A8` Llama-style Transformer LLM.

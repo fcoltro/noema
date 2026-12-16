@@ -19,7 +19,9 @@ use crate::hetero::{
 use crate::ir::{Hash128, LoopSchedule, Program, ProgramKind};
 use crate::jit::JitCode;
 use crate::verifier::{Contract, Rng64};
-use crate::x86_64::{CpuCaps, compile_program};
+#[cfg(not(target_arch = "aarch64"))]
+use crate::x86_64::compile_program;
+use crate::x86_64::CpuCaps;
 
 /// Backend automatically selected by NOEMA's heterogeneous runtime router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
