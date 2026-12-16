@@ -1,0 +1,4 @@
+# Boundary Contract: Overflow-safe quantized AI int8 dot product (llama.cpp inner loop)
+contract quantized_dot_i8
+kind dot_i8
+verify fuzz(50000)

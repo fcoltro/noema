@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::ir::{CombineOp, Graph, NodeId, Op, Program, ProgramKind};
+use crate::ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, NodeId, Op, Program, ProgramKind};
 use crate::jit::JitCode;
 
 /// Physical x86-64 64-bit general-purpose registers.
@@ -269,6 +269,22 @@ impl Asm {
         self.note(|| format!("mov {}, [{} + {}]", dst.name(), base.name(), disp));
         self.rex_w_rr(dst, base);
         self.code.push(0x8B);
+        self.emit_mem_disp(dst.idx(), base, disp);
+    }
+
+    pub fn load_u8_zext(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.note(|| format!("movzx {}, byte [{} + {}]", dst.name(), base.name(), disp));
+        self.rex_w_rr(dst, base);
+        self.code.push(0x0F);
+        self.code.push(0xB6);
+        self.emit_mem_disp(dst.idx(), base, disp);
+    }
+
+    pub fn load_i8_sext(&mut self, dst: Reg, base: Reg, disp: i32) {
+        self.note(|| format!("movsx {}, byte [{} + {}]", dst.name(), base.name(), disp));
+        self.rex_w_rr(dst, base);
+        self.code.push(0x0F);
+        self.code.push(0xBE);
         self.emit_mem_disp(dst.idx(), base, disp);
     }
 
@@ -711,6 +727,50 @@ impl Asm {
         self.note(|| format!("vpbroadcastq ymm{}, xmm{}", dst.idx(), src.idx()));
         self.vex3_l(dst.hi(), 0, src.hi(), 0x02, 0, 0, 1, 1);
         self.code.push(0x59);
+        self.modrm_rr(dst.idx(), src.idx());
+    }
+
+    pub fn vpbroadcastb(&mut self, dst: Ymm, src: Ymm) {
+        self.note(|| format!("vpbroadcastb ymm{}, xmm{}", dst.idx(), src.idx()));
+        self.vex3_l(dst.hi(), 0, src.hi(), 0x02, 0, 0, 1, 1);
+        self.code.push(0x78);
+        self.modrm_rr(dst.idx(), src.idx());
+    }
+
+    pub fn vpcmpeqb(&mut self, dst: Ymm, s1: Ymm, s2: Ymm) {
+        self.avx2_bin(0x01, 0x74, "vpcmpeqb", 1, dst, s1, s2);
+    }
+
+    pub fn vpmovmskb(&mut self, dst_gpr: Reg, src_ymm: Ymm) {
+        self.note(|| format!("vpmovmskb {}, ymm{}", dst_gpr.name(), src_ymm.idx()));
+        self.vex3_l(dst_gpr.hi(), 0, src_ymm.hi(), 0x01, 0, 0, 1, 1);
+        self.code.push(0xD7);
+        self.modrm_rr(dst_gpr.idx(), src_ymm.idx());
+    }
+
+    /// Load 16 signed i8 bytes from `[base + disp]` and sign-extend to 16x i16 in `dst`.
+    pub fn vpmovsxbw_load(&mut self, dst: Ymm, base: Reg, disp: i32) {
+        self.note(|| format!("vpmovsxbw ymm{}, [{} + {}]", dst.idx(), base.name(), disp));
+        self.vex3_l(dst.hi(), 0, base.hi(), 0x02, 0, 0, 1, 1);
+        self.code.push(0x20);
+        self.emit_mem_disp(dst.idx(), base, disp);
+    }
+
+    /// Multiply 16x i16 pairs and pairwise-add adjacent products into 8x i32 in ONE instruction!
+    pub fn vpmaddwd(&mut self, dst: Ymm, s1: Ymm, s2: Ymm) {
+        self.avx2_bin(0x01, 0xF5, "vpmaddwd", 1, dst, s1, s2);
+    }
+
+    /// Add 8x i32 lanes.
+    pub fn vpaddd(&mut self, dst: Ymm, s1: Ymm, s2: Ymm) {
+        self.avx2_bin(0x01, 0xFE, "vpaddd", 1, dst, s1, s2);
+    }
+
+    /// Sign-extend 4x i32 in `src_xmm` to 4x i64 in `dst_ymm`.
+    pub fn vpmovsxdq(&mut self, dst: Ymm, src: Ymm) {
+        self.note(|| format!("vpmovsxdq ymm{}, xmm{}", dst.idx(), src.idx()));
+        self.vex3_l(dst.hi(), 0, src.hi(), 0x02, 0, 0, 1, 1);
+        self.code.push(0x25);
         self.modrm_rr(dst.idx(), src.idx());
     }
 
@@ -2753,7 +2813,347 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
             asm.ret();
             JitCode::from_bytes(asm.code, asm.notes)
         }
+
+        // --- REAL-WORLD KILLER WEDGE A: AVX2 32-BYTE/ITER BYTE-STREAM SCANNING ---
+        ProgramKind::ByteScan { mode, schedule } => {
+            compile_byte_scan(*mode, schedule, caps, record_notes)
+        }
+
+        // --- REAL-WORLD KILLER WEDGE B: OVERFLOW-FREE AVX2 QUANTIZED INT8 AI DOT PRODUCT ---
+        ProgramKind::DotI8 { schedule } => compile_dot_i8(schedule, caps, record_notes),
     }
+}
+
+/// Compile high-throughput byte-stream scanner (`IsAscii`, `CountByte`, `CountJsonStructural`).
+/// Signature: `extern "C" fn(ptr: *const u8, len: usize, param: u64) -> i64`.
+fn compile_byte_scan(
+    mode: ByteScanKind,
+    schedule: &LoopSchedule,
+    caps: CpuCaps,
+    record_notes: bool,
+) -> Result<JitCode, String> {
+    let mut asm = Asm::new(record_notes);
+    let use_avx2 = schedule.vectorize_avx2 && caps.avx2;
+    let callee_saved = [
+        Reg::Rbx, Reg::Rbp, Reg::Rsi, Reg::Rdi, Reg::R12, Reg::R13, Reg::R14, Reg::R15,
+    ];
+    for &r in &callee_saved {
+        asm.push(r);
+    }
+    asm.sub_ri(Reg::Rsp, 200); // 64+8+200 = 272 (16B aligned); [0..160] = XMM6..XMM15
+    if use_avx2 {
+        for k in 0..10u8 {
+            asm.vmovdqu_store_xmm(Reg::Rsp, (k as i32) * 16, Ymm(6 + k));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // SysV (RDI=ptr, RSI=len, RDX=param) -> canonical (RCX=ptr, RDX=len, R8=param)
+        asm.mov_rr(Reg::R8, Reg::Rdx);
+        asm.mov_rr(Reg::Rdx, Reg::Rsi);
+        asm.mov_rr(Reg::Rcx, Reg::Rdi);
+    }
+
+    // RBX = ptr, RSI = end_total = ptr + len, R8 = param, R12 = scalar acc
+    asm.mov_rr(Reg::Rbx, Reg::Rcx);
+    asm.lea_sib(Reg::Rsi, Reg::Rbx, Reg::Rdx, 1, 0);
+    asm.mov_ri(Reg::R12, 0);
+
+    if use_avx2 {
+        let unroll = schedule.unroll.clamp(1, 4) as usize;
+        let k_accs = (schedule.accumulators.clamp(1, 4) as usize).min(unroll);
+        let step = unroll * 32;
+        let mask = !(step as i64 - 1);
+        asm.mov_rr(Reg::Rax, Reg::Rdx);
+        asm.mov_ri(Reg::Rcx, mask);
+        asm.and_rr(Reg::Rax, Reg::Rcx);
+        asm.lea_sib(Reg::Rdi, Reg::Rbx, Reg::Rax, 1, 0); // end_vec
+
+        match mode {
+            ByteScanKind::IsAscii => {
+                for lane in 0..k_accs {
+                    asm.vpxor(Ymm(lane as u8), Ymm(lane as u8), Ymm(lane as u8));
+                }
+                asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+                let j_skip = asm.jcc_placeholder(Cond::Ae);
+                let top = asm.code.len();
+                if schedule.prefetch_dist > 0 {
+                    asm.prefetcht0(Reg::Rbx, schedule.prefetch_dist as i32);
+                }
+                for u in 0..unroll {
+                    asm.vmovdqu_load_ymm(Ymm(12), Reg::Rbx, (u * 32) as i32);
+                    asm.vpor(Ymm((u % k_accs) as u8), Ymm((u % k_accs) as u8), Ymm(12));
+                }
+                asm.add_ri(Reg::Rbx, step as i32);
+                asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+                asm.jcc_back(Cond::B, top);
+                asm.patch_rel32(j_skip);
+
+                for lane in 1..k_accs {
+                    asm.vpor(Ymm(0), Ymm(0), Ymm(lane as u8));
+                }
+                asm.vpmovmskb(Reg::R12, Ymm(0)); // non-zero iff any byte >= 0x80!
+            }
+            ByteScanKind::CountByte => {
+                asm.vmovq_from_gpr(Ymm(4), Reg::R8);
+                asm.vpbroadcastb(Ymm(4), Ymm(4));
+                let accs = [Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+                for lane in 1..k_accs {
+                    asm.mov_ri(accs[lane], 0);
+                }
+                asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+                let j_skip = asm.jcc_placeholder(Cond::Ae);
+                let top = asm.code.len();
+                if schedule.prefetch_dist > 0 {
+                    asm.prefetcht0(Reg::Rbx, schedule.prefetch_dist as i32);
+                }
+                for u in 0..unroll {
+                    asm.vmovdqu_load_ymm(Ymm(12), Reg::Rbx, (u * 32) as i32);
+                    asm.vpcmpeqb(Ymm(12), Ymm(12), Ymm(4));
+                    asm.vpmovmskb(Reg::Rax, Ymm(12));
+                    asm.popcnt(Reg::Rax, Reg::Rax);
+                    asm.add_rr(accs[u % k_accs], Reg::Rax);
+                }
+                asm.add_ri(Reg::Rbx, step as i32);
+                asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+                asm.jcc_back(Cond::B, top);
+                asm.patch_rel32(j_skip);
+
+                for lane in 1..k_accs {
+                    asm.add_rr(Reg::R12, accs[lane]);
+                }
+            }
+            ByteScanKind::CountJsonStructural => {
+                // Pre-broadcast all 6 JSON structural tokens: { } [ ] : ,
+                let tokens: [i64; 6] = [b'{' as i64, b'}' as i64, b'[' as i64, b']' as i64, b':' as i64, b',' as i64];
+                for (idx, &tok) in tokens.iter().enumerate() {
+                    asm.mov_ri(Reg::Rax, tok);
+                    let y = Ymm(4 + idx as u8);
+                    asm.vmovq_from_gpr(y, Reg::Rax);
+                    asm.vpbroadcastb(y, y);
+                }
+                let accs = [Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+                for lane in 1..k_accs {
+                    asm.mov_ri(accs[lane], 0);
+                }
+                asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+                let j_skip = asm.jcc_placeholder(Cond::Ae);
+                let top = asm.code.len();
+                if schedule.prefetch_dist > 0 {
+                    asm.prefetcht0(Reg::Rbx, schedule.prefetch_dist as i32);
+                }
+                for u in 0..unroll {
+                    asm.vmovdqu_load_ymm(Ymm(12), Reg::Rbx, (u * 32) as i32);
+                    asm.vpcmpeqb(Ymm(13), Ymm(12), Ymm(4)); // '{'
+                    asm.vpcmpeqb(Ymm(14), Ymm(12), Ymm(5)); // '}'
+                    asm.vpor(Ymm(13), Ymm(13), Ymm(14));
+                    asm.vpcmpeqb(Ymm(14), Ymm(12), Ymm(6)); // '['
+                    asm.vpcmpeqb(Ymm(15), Ymm(12), Ymm(7)); // ']'
+                    asm.vpor(Ymm(14), Ymm(14), Ymm(15));
+                    asm.vpor(Ymm(13), Ymm(13), Ymm(14));
+                    asm.vpcmpeqb(Ymm(14), Ymm(12), Ymm(8)); // ':'
+                    asm.vpcmpeqb(Ymm(15), Ymm(12), Ymm(9)); // ','
+                    asm.vpor(Ymm(14), Ymm(14), Ymm(15));
+                    asm.vpor(Ymm(13), Ymm(13), Ymm(14));
+                    asm.vpmovmskb(Reg::Rax, Ymm(13));
+                    asm.popcnt(Reg::Rax, Reg::Rax);
+                    asm.add_rr(accs[u % k_accs], Reg::Rax);
+                }
+                asm.add_ri(Reg::Rbx, step as i32);
+                asm.cmp_rr(Reg::Rbx, Reg::Rdi);
+                asm.jcc_back(Cond::B, top);
+                asm.patch_rel32(j_skip);
+
+                for lane in 1..k_accs {
+                    asm.add_rr(Reg::R12, accs[lane]);
+                }
+            }
+        }
+    }
+
+    // Scalar tail loop (also serves as full fallback when AVX2 is disabled!)
+    asm.cmp_rr(Reg::Rbx, Reg::Rsi);
+    let j_skip_tail = asm.jcc_placeholder(Cond::Ae);
+    let tail_top = asm.code.len();
+    asm.load_u8_zext(Reg::Rax, Reg::Rbx, 0);
+    match mode {
+        ByteScanKind::IsAscii => {
+            asm.and_ri(Reg::Rax, 0x80);
+            asm.or_rr(Reg::R12, Reg::Rax);
+        }
+        ByteScanKind::CountByte => {
+            asm.mov_rr(Reg::Rdx, Reg::R8);
+            asm.and_ri(Reg::Rdx, 0xFF);
+            asm.cmp_rr(Reg::Rax, Reg::Rdx);
+            asm.setcc_zext(Cond::E, Reg::Rcx);
+            asm.add_rr(Reg::R12, Reg::Rcx);
+        }
+        ByteScanKind::CountJsonStructural => {
+            asm.mov_ri(Reg::Rdx, 0);
+            for &tok in &[b'{' as i32, b'}' as i32, b'[' as i32, b']' as i32, b':' as i32, b',' as i32] {
+                asm.cmp_ri(Reg::Rax, tok);
+                asm.setcc_zext(Cond::E, Reg::Rcx);
+                asm.or_rr(Reg::Rdx, Reg::Rcx);
+            }
+            asm.add_rr(Reg::R12, Reg::Rdx);
+        }
+    }
+    asm.add_ri(Reg::Rbx, 1);
+    asm.cmp_rr(Reg::Rbx, Reg::Rsi);
+    asm.jcc_back(Cond::B, tail_top);
+    asm.patch_rel32(j_skip_tail);
+
+    match mode {
+        ByteScanKind::IsAscii => {
+            asm.test_rr(Reg::R12, Reg::R12);
+            asm.setcc_zext(Cond::E, Reg::Rax);
+        }
+        _ => {
+            asm.mov_rr(Reg::Rax, Reg::R12);
+        }
+    }
+
+    if use_avx2 {
+        for k in 0..10u8 {
+            asm.vmovdqu_load_xmm(Ymm(6 + k), Reg::Rsp, (k as i32) * 16);
+        }
+        asm.vzeroupper();
+    }
+    asm.add_ri(Reg::Rsp, 200);
+    for &r in callee_saved.iter().rev() {
+        asm.pop(r);
+    }
+    asm.ret();
+    JitCode::from_bytes(asm.code, asm.notes)
+}
+
+/// Compile overflow-safe AVX2 quantized `int8` AI dot product (`vpmovsxbw` + `vpmaddwd` + `vpaddd`!).
+/// Blocked every 16,384 elements into 64-bit widening accumulators -> ZERO i32 overflow for ANY length!
+/// Signature: `extern "C" fn(a: *const i8, b: *const i8, len: usize) -> i64`.
+fn compile_dot_i8(
+    schedule: &LoopSchedule,
+    caps: CpuCaps,
+    record_notes: bool,
+) -> Result<JitCode, String> {
+    let mut asm = Asm::new(record_notes);
+    let use_avx2 = schedule.vectorize_avx2 && caps.avx2;
+    let callee_saved = [
+        Reg::Rbx, Reg::Rbp, Reg::Rsi, Reg::Rdi, Reg::R12, Reg::R13, Reg::R14, Reg::R15,
+    ];
+    for &r in &callee_saved {
+        asm.push(r);
+    }
+    asm.sub_ri(Reg::Rsp, 200);
+    if use_avx2 {
+        for k in 0..10u8 {
+            asm.vmovdqu_store_xmm(Reg::Rsp, (k as i32) * 16, Ymm(6 + k));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        // SysV (RDI=a, RSI=b, RDX=len) -> canonical (RCX=a, RDX=b, R8=len)
+        asm.mov_rr(Reg::R8, Reg::Rdx);
+        asm.mov_rr(Reg::Rdx, Reg::Rsi);
+        asm.mov_rr(Reg::Rcx, Reg::Rdi);
+    }
+
+    // RBX = a, RSI = b, RDI = remaining_len, R12 = total_i64_sum = 0
+    asm.mov_rr(Reg::Rbx, Reg::Rcx);
+    asm.mov_rr(Reg::Rsi, Reg::Rdx);
+    asm.mov_rr(Reg::Rdi, Reg::R8);
+    asm.mov_ri(Reg::R12, 0);
+
+    if use_avx2 {
+        let unroll = schedule.unroll.clamp(1, 4) as usize;
+        let k_accs = (schedule.accumulators.clamp(1, 4) as usize).min(unroll);
+        let step = unroll * 16; // 16, 32, or 64 signed i8 MACs per inner iteration!
+
+        // Outer overflow-safety block loop: while RDI >= step
+        asm.cmp_ri(Reg::Rdi, step as i32);
+        let j_skip_outer = asm.jcc_placeholder(Cond::B);
+
+        let outer_top = asm.code.len();
+        // R10 = min(RDI & !(step - 1), 16384)
+        asm.mov_rr(Reg::R10, Reg::Rdi);
+        asm.mov_ri(Reg::Rax, !(step as i64 - 1));
+        asm.and_rr(Reg::R10, Reg::Rax);
+        asm.mov_ri(Reg::Rax, 16384);
+        asm.cmp_rr(Reg::R10, Reg::Rax);
+        asm.cmov(Cond::A, Reg::R10, Reg::Rax);
+
+        // R9 = RBX + R10 (end pointer for this safe block)
+        asm.lea_sib(Reg::R9, Reg::Rbx, Reg::R10, 1, 0);
+
+        for lane in 0..k_accs {
+            asm.vpxor(Ymm(lane as u8), Ymm(lane as u8), Ymm(lane as u8));
+        }
+
+        let inner_top = asm.code.len();
+        if schedule.prefetch_dist > 0 {
+            asm.prefetcht0(Reg::Rbx, schedule.prefetch_dist as i32);
+            asm.prefetcht0(Reg::Rsi, schedule.prefetch_dist as i32);
+        }
+        for u in 0..unroll {
+            asm.vpmovsxbw_load(Ymm(12), Reg::Rbx, (u * 16) as i32);
+            asm.vpmovsxbw_load(Ymm(13), Reg::Rsi, (u * 16) as i32);
+            asm.vpmaddwd(Ymm(12), Ymm(12), Ymm(13));
+            asm.vpaddd(Ymm((u % k_accs) as u8), Ymm((u % k_accs) as u8), Ymm(12));
+        }
+        asm.add_ri(Reg::Rbx, step as i32);
+        asm.add_ri(Reg::Rsi, step as i32);
+        asm.cmp_rr(Reg::Rbx, Reg::R9);
+        asm.jcc_back(Cond::B, inner_top);
+
+        // Reduce YMM0..YMM(k_accs-1) (i32) -> i64 and accumulate into R12!
+        for lane in 1..k_accs {
+            asm.vpaddd(Ymm(0), Ymm(0), Ymm(lane as u8));
+        }
+        asm.vpmovsxdq(Ymm(1), Ymm(0)); // low 4 x i32 -> 4 x i64
+        asm.vextracti128(Ymm(2), Ymm(0), 1); // high 4 x i32
+        asm.vpmovsxdq(Ymm(2), Ymm(2)); // high 4 x i32 -> 4 x i64
+        asm.vpaddq(Ymm(1), Ymm(1), Ymm(2));
+        asm.vextracti128(Ymm(2), Ymm(1), 1);
+        asm.vpaddq_xmm(Ymm(1), Ymm(1), Ymm(2));
+        asm.vpsrldq_xmm(Ymm(2), Ymm(1), 8);
+        asm.vpaddq_xmm(Ymm(1), Ymm(1), Ymm(2));
+        asm.vmovq_to_gpr(Reg::Rax, Ymm(1));
+        asm.add_rr(Reg::R12, Reg::Rax);
+
+        asm.sub_rr(Reg::Rdi, Reg::R10);
+        asm.cmp_ri(Reg::Rdi, step as i32);
+        asm.jcc_back(Cond::Ae, outer_top);
+        asm.patch_rel32(j_skip_outer);
+    }
+
+    // Scalar cleanup tail (handles any remaining len % step bytes cleanly)
+    asm.test_rr(Reg::Rdi, Reg::Rdi);
+    let j_skip_tail = asm.jcc_placeholder(Cond::E);
+    let tail_top = asm.code.len();
+    asm.load_i8_sext(Reg::Rax, Reg::Rbx, 0);
+    asm.load_i8_sext(Reg::Rdx, Reg::Rsi, 0);
+    asm.imul_rr(Reg::Rax, Reg::Rdx);
+    asm.add_rr(Reg::R12, Reg::Rax);
+    asm.add_ri(Reg::Rbx, 1);
+    asm.add_ri(Reg::Rsi, 1);
+    asm.sub_ri(Reg::Rdi, 1);
+    asm.jcc_back(Cond::Ne, tail_top);
+    asm.patch_rel32(j_skip_tail);
+
+    asm.mov_rr(Reg::Rax, Reg::R12);
+    if use_avx2 {
+        for k in 0..10u8 {
+            asm.vmovdqu_load_xmm(Ymm(6 + k), Reg::Rsp, (k as i32) * 16);
+        }
+        asm.vzeroupper();
+    }
+    asm.add_ri(Reg::Rsp, 200);
+    for &r in callee_saved.iter().rev() {
+        asm.pop(r);
+    }
+    asm.ret();
+    JitCode::from_bytes(asm.code, asm.notes)
 }
 
 fn is_pure_compare_exchange_network(g: &Graph) -> bool {

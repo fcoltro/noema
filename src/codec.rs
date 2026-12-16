@@ -1,4 +1,4 @@
-use crate::ir::{CombineOp, Graph, LoopSchedule, NodeId, Op, Program, ProgramKind};
+use crate::ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, NodeId, Op, Program, ProgramKind};
 
 /// Magic bytes for NOEMA binary graph files (`.nma`).
 pub const MAGIC: [u8; 4] = *b"NMA\0";
@@ -306,6 +306,15 @@ pub fn encode_program(prog: &Program) -> Vec<u8> {
             out.push(0x04);
             encode_schedule(schedule, &mut out);
         }
+        ProgramKind::ByteScan { mode, schedule } => {
+            out.push(0x05);
+            out.push(*mode as u8);
+            encode_schedule(schedule, &mut out);
+        }
+        ProgramKind::DotI8 { schedule } => {
+            out.push(0x06);
+            encode_schedule(schedule, &mut out);
+        }
     }
     let compacted = prog.graph.compact();
     encode_graph(&compacted, &mut out);
@@ -342,6 +351,17 @@ pub fn decode_program(data: &[u8]) -> Result<Program, String> {
         0x04 => {
             let schedule = decode_schedule(data, &mut pos)?;
             ProgramKind::ArrayScan { schedule }
+        }
+        0x05 => {
+            let m = *data.get(pos).ok_or("EOF reading byte_scan mode")?;
+            pos += 1;
+            let mode = ByteScanKind::from_u8(m).ok_or("invalid byte_scan mode")?;
+            let schedule = decode_schedule(data, &mut pos)?;
+            ProgramKind::ByteScan { mode, schedule }
+        }
+        0x06 => {
+            let schedule = decode_schedule(data, &mut pos)?;
+            ProgramKind::DotI8 { schedule }
         }
         other => return Err(format!("unknown program kind 0x{:02x}", other)),
     };

@@ -502,3 +502,167 @@ pub fn bench_array_kernel(
         rust_source_bytes: rust_src_bytes,
     }
 }
+
+// ============================================================================
+// Milestone 3: Real-World Killer Wedge Baselines (Byte-Scan & Quantized AI i8)
+// ============================================================================
+
+#[inline(never)]
+pub fn rust_is_ascii_idiomatic(data: &[u8]) -> i64 {
+    for &b in data {
+        if b >= 0x80 {
+            return 0;
+        }
+    }
+    1
+}
+
+#[inline(never)]
+pub fn rust_is_ascii_expert(data: &[u8]) -> i64 {
+    data.is_ascii() as i64
+}
+
+#[inline(never)]
+pub fn rust_count_byte_idiomatic(data: &[u8], target: u8) -> i64 {
+    let mut c = 0i64;
+    for &b in data {
+        if b == target {
+            c += 1;
+        }
+    }
+    c
+}
+
+#[inline(never)]
+pub fn rust_count_byte_expert(data: &[u8], target: u8) -> i64 {
+    data.iter().filter(|&&b| b == target).count() as i64
+}
+
+#[inline(never)]
+pub fn rust_count_json_idiomatic(data: &[u8]) -> i64 {
+    let mut c = 0i64;
+    for &b in data {
+        match b {
+            b'{' | b'}' | b'[' | b']' | b':' | b',' => c += 1,
+            _ => {}
+        }
+    }
+    c
+}
+
+#[inline(never)]
+pub fn rust_count_json_expert(data: &[u8]) -> i64 {
+    let mut c = 0i64;
+    for chunk in data.chunks_exact(32) {
+        let mut local = 0u32;
+        for &b in chunk {
+            local += ((b == b'{') | (b == b'}') | (b == b'[') | (b == b']') | (b == b':') | (b == b',')) as u32;
+        }
+        c += local as i64;
+    }
+    for &b in data.chunks_exact(32).remainder() {
+        c += ((b == b'{') | (b == b'}') | (b == b'[') | (b == b']') | (b == b':') | (b == b',')) as i64;
+    }
+    c
+}
+
+#[inline(never)]
+pub fn rust_dot_i8_idiomatic(a: &[i8], b: &[i8]) -> i64 {
+    let mut sum = 0i64;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        sum += (x as i64) * (y as i64);
+    }
+    sum
+}
+
+#[inline(never)]
+pub fn rust_dot_i8_expert(a: &[i8], b: &[i8]) -> i64 {
+    // Blocked i32 accumulation matching llama.cpp style for LLVM auto-vectorization
+    let mut total = 0i64;
+    for (ca, cb) in a.chunks(16384).zip(b.chunks(16384)) {
+        let mut s = 0i32;
+        for (&x, &y) in ca.iter().zip(cb.iter()) {
+            s += (x as i32) * (y as i32);
+        }
+        total += s as i64;
+    }
+    total
+}
+
+pub fn bench_byte_scan(
+    task: &str,
+    data: &[u8],
+    param: u64,
+    rust_idiomatic: impl Fn(&[u8]) -> i64,
+    rust_expert: impl Fn(&[u8]) -> i64,
+    noema_jit: &JitCode,
+    graph_bytes: usize,
+    rust_src_bytes: usize,
+) -> BenchResult {
+    let nf = noema_jit.as_byte_scan_fn();
+    let e_id = rust_idiomatic(data);
+    let e_ex = rust_expert(data);
+    let e_no = nf(data.as_ptr(), data.len(), param);
+    assert_eq!(e_id, e_ex, "{task}: idiomatic vs expert mismatch");
+    assert_eq!(e_no, e_ex, "{task}: NOEMA JIT mismatch (got {e_no}, exp {e_ex})");
+
+    let n = data.len();
+    let (id_ns, _) = median_ns_and_cycles(15, n, || {
+        black_box(rust_idiomatic(black_box(data)));
+    });
+    let (ex_ns, _) = median_ns_and_cycles(15, n, || {
+        black_box(rust_expert(black_box(data)));
+    });
+    let (no_ns, no_cyc) = median_ns_and_cycles(15, n, || {
+        black_box(nf(black_box(data.as_ptr()), n, param));
+    });
+
+    BenchResult {
+        task: task.to_string(),
+        idiomatic_ns: id_ns,
+        expert_ns: ex_ns,
+        noema_ns: no_ns,
+        noema_cycles_per_op: no_cyc,
+        noema_graph_bytes: graph_bytes,
+        noema_x86_bytes: noema_jit.code_len(),
+        rust_source_bytes: rust_src_bytes,
+    }
+}
+
+pub fn bench_dot_i8(
+    task: &str,
+    a: &[i8],
+    b: &[i8],
+    noema_jit: &JitCode,
+    graph_bytes: usize,
+    rust_src_bytes: usize,
+) -> BenchResult {
+    let nf = noema_jit.as_dot_i8_fn();
+    let e_id = rust_dot_i8_idiomatic(a, b);
+    let e_ex = rust_dot_i8_expert(a, b);
+    let e_no = nf(a.as_ptr(), b.as_ptr(), a.len());
+    assert_eq!(e_id, e_ex, "{task}: idiomatic vs expert mismatch");
+    assert_eq!(e_no, e_ex, "{task}: NOEMA JIT mismatch (got {e_no}, exp {e_ex})");
+
+    let n = a.len();
+    let (id_ns, _) = median_ns_and_cycles(19, n, || {
+        black_box(rust_dot_i8_idiomatic(black_box(a), black_box(b)));
+    });
+    let (ex_ns, _) = median_ns_and_cycles(19, n, || {
+        black_box(rust_dot_i8_expert(black_box(a), black_box(b)));
+    });
+    let (no_ns, no_cyc) = median_ns_and_cycles(19, n, || {
+        black_box(nf(black_box(a.as_ptr()), black_box(b.as_ptr()), n));
+    });
+
+    BenchResult {
+        task: task.to_string(),
+        idiomatic_ns: id_ns,
+        expert_ns: ex_ns,
+        noema_ns: no_ns,
+        noema_cycles_per_op: no_cyc,
+        noema_graph_bytes: graph_bytes,
+        noema_x86_bytes: noema_jit.code_len(),
+        rust_source_bytes: rust_src_bytes,
+    }
+}

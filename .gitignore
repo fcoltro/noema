@@ -1,5 +1,5 @@
 /target
-/artifacts/*.nma
+/artifacts
 *.pdb
 .DS_Store
 Thumbs.db

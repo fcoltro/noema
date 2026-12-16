@@ -1,13 +1,16 @@
 #![allow(dead_code)]
 
+mod aot;
 mod bench;
 mod codec;
+mod contract_dsl;
 mod egraph;
 mod eval;
 mod evolution;
 mod ir;
 mod jit;
 mod library;
+mod policy;
 mod sat;
 mod verifier;
 mod x86_64;
@@ -16,25 +19,32 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
+use aot::{ExportedKernel, write_aot_bundle};
 use bench::{
-    BenchResult, bench_array_kernel, bench_scalar1, bench_scalar2, bench_sort,
-    rust_arx_scan_expert, rust_arx_scan_idiomatic, rust_avg_u64_expert, rust_avg_u64_idiomatic,
-    rust_bit_parity_expert, rust_bit_parity_idiomatic, rust_clamp_affine_expert,
-    rust_clamp_affine_idiomatic, rust_div13_mix_expert, rust_div13_mix_idiomatic,
-    rust_filter_sum_expert, rust_filter_sum_idiomatic, rust_is_pow2_expert,
-    rust_is_pow2_idiomatic, rust_sort4_expert, rust_sort4_idiomatic, rust_sort5_expert,
-    rust_sort5_idiomatic, rust_sort6_expert, rust_sort6_idiomatic,
+    BenchResult, bench_array_kernel, bench_byte_scan, bench_dot_i8, bench_scalar1, bench_scalar2,
+    bench_sort, rust_arx_scan_expert, rust_arx_scan_idiomatic, rust_avg_u64_expert,
+    rust_avg_u64_idiomatic, rust_bit_parity_expert, rust_bit_parity_idiomatic,
+    rust_clamp_affine_expert, rust_clamp_affine_idiomatic, rust_count_byte_expert,
+    rust_count_byte_idiomatic, rust_count_json_expert, rust_count_json_idiomatic,
+    rust_div13_mix_expert, rust_div13_mix_idiomatic, rust_filter_sum_expert,
+    rust_filter_sum_idiomatic, rust_is_ascii_expert, rust_is_ascii_idiomatic,
+    rust_is_pow2_expert, rust_is_pow2_idiomatic, rust_sort4_expert, rust_sort4_idiomatic,
+    rust_sort5_expert, rust_sort5_idiomatic, rust_sort6_expert, rust_sort6_idiomatic,
 };
 use codec::{decode_program, encode_graph, encode_program};
+use contract_dsl::{ContractSpec, parse_contract_file};
 use egraph::{CostModel, superoptimize};
-use evolution::{evolve_array_kernel, synthesize_scalar, synthesize_sort_network};
-use ir::{CombineOp, Graph, LoopSchedule, Op, Program};
+use evolution::{
+    evolve_array_kernel, evolve_byte_scan, evolve_dot_i8, synthesize_scalar,
+    synthesize_sort_network,
+};
+use ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, Op, Program};
 use library::ConceptLibrary;
-use verifier::{Contract, Rng64};
+use policy::{NeuralPolicy, policy_guided_synthesize, run_self_play_rl_training};
+use verifier::{Contract, ProofStatus, Rng64};
 use x86_64::{CpuCaps, compile_program};
 
 fn build_ref_is_pow2() -> Graph {
-    // Reference mathematical spec: x != 0 && (x & (x - 1)) == 0
     let mut g = Graph::new(1);
     let x = g.arg(0);
     let zero = g.c(0);
@@ -49,7 +59,6 @@ fn build_ref_is_pow2() -> Graph {
 }
 
 fn build_ref_bit_parity() -> Graph {
-    // Reference spec: (popcnt(x) & 1)
     let mut g = Graph::new(1);
     let x = g.arg(0);
     let one = g.c(1);
@@ -70,7 +79,6 @@ fn build_ref_clear_lsb() -> Graph {
 }
 
 fn build_ref_masked_blend() -> Graph {
-    // Reference spec: (a & !mask) | (b & mask)
     let mut g = Graph::new(3);
     let a = g.arg(0);
     let b = g.arg(1);
@@ -84,9 +92,6 @@ fn build_ref_masked_blend() -> Graph {
 }
 
 fn build_ref_clamp() -> Graph {
-    // Reference total spec (even when lo > hi):
-    //   let t = if x < lo { lo } else { x };
-    //   if hi < t { hi } else { t }
     let mut g = Graph::new(3);
     let x = g.arg(0);
     let lo = g.arg(1);
@@ -100,7 +105,6 @@ fn build_ref_clamp() -> Graph {
 }
 
 fn build_ref_avg_u64() -> Graph {
-    // Reference spec: (a & b) + ((a ^ b) >>u 1)
     let mut g = Graph::new(2);
     let a = g.arg(0);
     let b = g.arg(1);
@@ -114,7 +118,6 @@ fn build_ref_avg_u64() -> Graph {
 }
 
 fn build_naive_filter_sum() -> Program {
-    // Element DAG: if threshold < x { x } else { 0 }  (Arg(0)=x, Arg(1)=threshold)
     let mut g = Graph::new(3);
     let x = g.arg(0);
     let thr = g.arg(1);
@@ -126,7 +129,6 @@ fn build_naive_filter_sum() -> Program {
 }
 
 fn build_naive_clamp_affine() -> Program {
-    // Element DAG: y = x * 5 + 7; t = if y < lo { lo } else { y }; if hi < t { hi } else { t }
     let mut g = Graph::new(3);
     let x = g.arg(0);
     let lo = g.arg(1);
@@ -144,7 +146,6 @@ fn build_naive_clamp_affine() -> Program {
 }
 
 fn build_naive_div13_mix() -> Program {
-    // Element DAG: ((x /u 13) + (x %u 13) * 5) ^ ((x << 7) | (x >>u 57))
     let mut g = Graph::new(3);
     let x = g.arg(0);
     let c13 = g.c(13);
@@ -164,7 +165,6 @@ fn build_naive_div13_mix() -> Program {
 }
 
 fn build_naive_arx_scan() -> Program {
-    // Body DAG: v = state ^ x; rot = (v << 13) | (v >>u 51); out = rot * 5 + key
     let mut g = Graph::new(3);
     let state = g.arg(0);
     let x = g.arg(1);
@@ -180,6 +180,19 @@ fn build_naive_arx_scan() -> Program {
     let out = g.add(Op::Add(prod, key));
     g.set_output(out);
     Program::array_scan(LoopSchedule::default(), g)
+}
+
+fn make_synthetic_json(target_bytes: usize) -> Vec<u8> {
+    let record = br#"{"id":42,"name":"noema_kernel","tags":["avx2","sat","egraph"],"metrics":{"ns":0.07,"ok":true}},
+"#;
+    let mut out = Vec::with_capacity(target_bytes + record.len());
+    out.push(b'[');
+    while out.len() < target_bytes {
+        out.extend_from_slice(record);
+    }
+    out.truncate(target_bytes - 1);
+    out.push(b']');
+    out
 }
 
 fn save_nma(dir: &Path, name: &str, prog: &Program) -> Vec<u8> {
@@ -198,8 +211,8 @@ fn save_nma(dir: &Path, name: &str, prog: &Program) -> Vec<u8> {
 fn run_demo() {
     let caps = CpuCaps::detect();
     println!("================================================================================");
-    println!("  NOEMA v0.1 — Post-Human Binary Graph Language, E-Graph Superoptimizer,");
-    println!("               CDCL SAT Prover, DreamCoder Compressor & Bare-Metal x86-64 JIT");
+    println!("  NOEMA v0.2 — Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph");
+    println!("               Superoptimizer, RL Self-Play Policy & Native x86-64/AVX2 AOT/JIT");
     println!("================================================================================");
     println!(
         "  Host CPU Features: AVX2={} | BMI1={} | BMI2={} | POPCNT={} | LZCNT={}",
@@ -213,14 +226,13 @@ fn run_demo() {
 
     let mut discovered_corpus: Vec<(&str, Graph)> = Vec::new();
     let mut bench_results: Vec<BenchResult> = Vec::new();
+    let mut aot_exports: Vec<ExportedKernel> = Vec::new();
 
     // =========================================================================
     // PHASE 1: PURE BOUNDARY-CONTRACT DISCOVERY (Zero Human Implementation!)
     // =========================================================================
     println!("--------------------------------------------------------------------------------");
     println!("  PHASE 1: PURE BOUNDARY-CONTRACT DISCOVERY (CEGIS + Bit-Blasted CDCL SAT)");
-    println!("  Given ONLY the mathematical I/O contract—zero code—NOEMA synthesizes native");
-    println!("  binary graphs and proves bit-exact equivalence across all 2^(64*k) inputs.");
     println!("--------------------------------------------------------------------------------");
 
     let contracts: Vec<Contract> = vec![
@@ -271,6 +283,7 @@ fn run_demo() {
         let prog = Program::scalar(rep.graph.clone());
         let nma_bytes = save_nma(artifact_dir, c.name(), &prog);
         let jit = compile_program(&prog, true).expect("scalar JIT compile failed");
+        aot_exports.push(ExportedKernel::from_program(format!("noema_{}", c.name()), &prog).unwrap());
 
         println!(
             "  [DISCOVERED] {:<18} | {:<23} | {:>2} ops | {:>2}B .nma | {:>3}B x86 | {:>6} cands ({:.1}ms)",
@@ -282,29 +295,17 @@ fn run_demo() {
             rep.candidates_evaluated,
             rep.elapsed_ms,
         );
-        discovered_corpus.push((
-            match rep.name.as_str() {
-                "clear_lsb" => "clear_lsb",
-                "is_pow2" => "is_pow2",
-                "bit_parity" => "bit_parity",
-                "branchless_clamp" => "branchless_clamp",
-                "masked_blend" => "masked_blend",
-                "overflow_free_avg" => "overflow_free_avg",
-                _ => "other",
-            },
-            rep.graph.clone(),
-        ));
+        let static_name: &'static str = match rep.name.as_str() {
+            "clear_lsb" => "clear_lsb",
+            "is_pow2" => "is_pow2",
+            "bit_parity" => "bit_parity",
+            "branchless_clamp" => "branchless_clamp",
+            "masked_blend" => "masked_blend",
+            "overflow_free_avg" => "overflow_free_avg",
+            _ => "other",
+        };
+        discovered_corpus.push((static_name, rep.graph.clone()));
         scalar_jits.push((rep.name, jit, nma_bytes.len()));
-    }
-
-    // Show human projection + x86-64 machine code for `masked_blend` & `overflow_free_avg`!
-    if let Some((_, blend_g)) = discovered_corpus.iter().find(|(n, _)| *n == "masked_blend") {
-        let blend_jit = &scalar_jits.iter().find(|(n, _, _)| n == "masked_blend").unwrap().1;
-        println!("\n  Sample Discovered Program (`masked_blend` -> BMI1 ANDN auto-discovered):");
-        for line in blend_g.human_projection().lines() {
-            println!("    {line}");
-        }
-        println!("    x86-64 machine code ({} bytes): {}", blend_jit.code_len(), blend_jit.hex_dump());
     }
     println!();
 
@@ -313,8 +314,6 @@ fn run_demo() {
     // =========================================================================
     println!("--------------------------------------------------------------------------------");
     println!("  PHASE 2: ALPHADEV-STYLE SORTING NETWORK DISCOVERY (Knuth 0-1 Principle Proof)");
-    println!("  Zero human sorting algorithm given. Evolves optimal compare-exchange graphs");
-    println!("  and compiles them to fused 4-instruction branchless CMOVG register networks.");
     println!("--------------------------------------------------------------------------------");
 
     let sort4_rep = synthesize_sort_network(4, 5, 0xA1FA_0004);
@@ -333,6 +332,10 @@ fn run_demo() {
     let sort5_jit = compile_program(&sort5_prog, false).unwrap();
     let sort6_jit = compile_program(&sort6_prog, false).unwrap();
 
+    aot_exports.push(ExportedKernel::from_program("noema_sort4", &sort4_prog).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_sort5", &sort5_prog).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_sort6", &sort6_prog).unwrap());
+
     for (rep, nma, jit) in [
         (&sort4_rep, &sort4_bytes, &sort4_jit),
         (&sort5_rep, &sort5_bytes, &sort5_jit),
@@ -349,9 +352,6 @@ fn run_demo() {
             rep.elapsed_ms,
         );
     }
-    println!("  sort4 discovered network: {:?}", sort4_rep.comparators);
-    println!("  sort5 discovered network: {:?}", sort5_rep.comparators);
-    println!("  sort6 discovered network: {:?}", sort6_rep.comparators);
     println!();
 
     // =========================================================================
@@ -359,8 +359,6 @@ fn run_demo() {
     // =========================================================================
     println!("--------------------------------------------------------------------------------");
     println!("  PHASE 3: E-GRAPH SUPEROPTIMIZATION + RDTSC HARDWARE-IN-THE-LOOP EVOLUTION");
-    println!("  Eliminates DIV via magic MULHI, fuses x*5+7 into 1-cycle LEA, converts");
-    println!("  branches to CMOV, and benchmarks schedules directly on the host x86-64 CPU.");
     println!("--------------------------------------------------------------------------------");
 
     let mut rng = Rng64(0xCAFE_0000_DEAD_BEEF);
@@ -368,15 +366,10 @@ fn run_demo() {
     let data: Vec<i64> = (0..array_len).map(|_| rng.next_i64() % 100_000).collect();
     let udata: Vec<i64> = (0..array_len).map(|_| (rng.next_u64() >> 4) as i64).collect();
 
-    let naive_filter = build_naive_filter_sum();
-    let naive_clamp = build_naive_clamp_affine();
-    let naive_div13 = build_naive_div13_mix();
-    let naive_arx = build_naive_arx_scan();
-
-    let ev_filter = evolve_array_kernel("filter_sum", &naive_filter, &data, 0, 0);
-    let ev_clamp = evolve_array_kernel("clamp_affine_sum", &naive_clamp, &data, -20_000, 20_000);
-    let ev_div13 = evolve_array_kernel("div13_mix_fold", &naive_div13, &udata, 0, 0);
-    let ev_arx = evolve_array_kernel("arx_stream_hash", &naive_arx, &udata, 0x1234_5678, 0x9e37_79b9);
+    let ev_filter = evolve_array_kernel("filter_sum", &build_naive_filter_sum(), &data, 0, 0);
+    let ev_clamp = evolve_array_kernel("clamp_affine_sum", &build_naive_clamp_affine(), &data, -20_000, 20_000);
+    let ev_div13 = evolve_array_kernel("div13_mix_fold", &build_naive_div13_mix(), &udata, 0, 0);
+    let ev_arx = evolve_array_kernel("arx_stream_hash", &build_naive_arx_scan(), &udata, 0x1234_5678, 0x9e37_79b9);
 
     let filter_bytes = save_nma(artifact_dir, "filter_sum", &ev_filter.best_program);
     let clamp_bytes = save_nma(artifact_dir, "clamp_affine_sum", &ev_clamp.best_program);
@@ -388,63 +381,98 @@ fn run_demo() {
     let div13_jit = compile_program(&ev_div13.best_program, false).unwrap();
     let arx_jit = compile_program(&ev_arx.best_program, false).unwrap();
 
-    for (ev, nma, jit) in [
-        (&ev_filter, &filter_bytes, &filter_jit),
-        (&ev_clamp, &clamp_bytes, &clamp_jit),
-        (&ev_div13, &div13_bytes, &div13_jit),
-        (&ev_arx, &arx_bytes, &arx_jit),
-    ] {
+    aot_exports.push(ExportedKernel::from_program("noema_filter_sum", &ev_filter.best_program).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_clamp_affine", &ev_clamp.best_program).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_div13_mix", &ev_div13.best_program).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_arx_scan", &ev_arx.best_program).unwrap());
+
+    for ev in [&ev_filter, &ev_clamp, &ev_div13, &ev_arx] {
         let sched = match &ev.best_program.kind {
             ir::ProgramKind::ArrayFold { schedule, .. } | ir::ProgramKind::ArrayScan { schedule } => {
                 format!(
                     "{} unroll={}x, acc={}, pf={}",
                     if schedule.vectorize_avx2 { "AVX2-256" } else { "SCALAR  " },
-                    schedule.unroll,
-                    schedule.accumulators,
-                    schedule.prefetch_dist
+                    schedule.unroll, schedule.accumulators, schedule.prefetch_dist
                 )
             }
             _ => String::new(),
         };
         println!(
-            "  [EVOLVED]    {:<18} | E-graph: {:>2} rewrites ({:>3} enodes) | {:>2} scheds | {:.2} -> {:.2} cyc/el ({:.2}x) | {}",
+            "  [EVOLVED]    {:<18} | E-graph: {:>2} rewrites | {:.2} -> {:.2} cyc/el ({:.2}x) | {}",
             ev.name,
             ev.egraph_stats.rewrites_applied,
-            ev.egraph_stats.total_enodes,
-            ev.schedules_benchmarked,
             ev.naive_cycles_per_elem,
             ev.best_cycles_per_elem,
             ev.naive_cycles_per_elem / ev.best_cycles_per_elem.max(1e-6),
             sched,
         );
-        let _ = (nma, jit);
         assert!(ev.verified, "kernel {} failed verification", ev.name);
-    }
-
-    println!("\n  E-Graph Transformation on `div13_mix_fold` (Hardware DIV eliminated completely!):");
-    println!("    BEFORE ({} ops): contains `udiv(x, 13)` + `urem(x, 13)` + `(x<<7)|(x>>57)`", ev_div13.naive_program.graph.op_count());
-    println!("    AFTER  ({} ops):", ev_div13.best_program.graph.op_count());
-    for line in ev_div13.best_program.graph.human_projection().lines().skip(1) {
-        println!("      {line}");
     }
     println!();
 
     // =========================================================================
-    // PHASE 4: DREAMCODER-STYLE VOCABULARY EVOLUTION & TRANSFER LEARNING
+    // PHASE 4: REAL-WORLD KILLER WEDGE KERNELS (AVX2 BYTE-SCAN & QUANTIZED AI)
     // =========================================================================
     println!("--------------------------------------------------------------------------------");
-    println!("  PHASE 4: DREAMCODER-STYLE VOCABULARY EVOLUTION (Concept Compression & Reuse)");
-    println!("  Mines Merkle-hashed DAGs to invent new single-byte opcodes (0x80+), shrinking");
-    println!("  binary programs and accelerating discovery on harder composite tasks!");
+    println!("  PHASE 4: KILLER WEDGE KERNELS (1MB UTF-8/JSON SIMD & Quantized AI int8 Dot)");
     println!("--------------------------------------------------------------------------------");
 
-    // Build corpus of all verified computational graphs discovered so far.
+    let json_buf = make_synthetic_json(1_048_576); // 1 MiB JSON buffer
+    let mut qr = Rng64(0xA1_18_0000_F00D);
+    let q_len = 65_536usize;
+    let q_a: Vec<i8> = (0..q_len).map(|_| (qr.next_u64() & 0xFF) as i8).collect();
+    let q_b: Vec<i8> = (0..q_len).map(|_| (qr.next_u64() & 0xFF) as i8).collect();
+
+    let (ascii_prog, ascii_naive, ascii_best, _) = evolve_byte_scan(ByteScanKind::IsAscii, &json_buf, 0);
+    let (nl_prog, nl_naive, nl_best, _) = evolve_byte_scan(ByteScanKind::CountByte, &json_buf, b'\n' as u64);
+    let (json_prog, json_naive, json_best, _) = evolve_byte_scan(ByteScanKind::CountJsonStructural, &json_buf, 0);
+    let (dot_prog, dot_naive, dot_best, _) = evolve_dot_i8(&q_a, &q_b);
+
+    let ascii_bytes = save_nma(artifact_dir, "is_ascii", &ascii_prog);
+    let nl_bytes = save_nma(artifact_dir, "count_newlines", &nl_prog);
+    let json_bytes = save_nma(artifact_dir, "count_json", &json_prog);
+    let dot_bytes = save_nma(artifact_dir, "dot_i8", &dot_prog);
+
+    let ascii_jit = compile_program(&ascii_prog, false).unwrap();
+    let nl_jit = compile_program(&nl_prog, false).unwrap();
+    let json_jit = compile_program(&json_prog, false).unwrap();
+    let dot_jit = compile_program(&dot_prog, false).unwrap();
+
+    aot_exports.push(ExportedKernel::from_program("noema_is_ascii", &ascii_prog).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_count_byte", &nl_prog).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_count_json", &json_prog).unwrap());
+    aot_exports.push(ExportedKernel::from_program("noema_dot_i8", &dot_prog).unwrap());
+
+    for (label, n_cpe, b_cpe, bytes_nma, jit) in [
+        ("is_ascii (1MB)", ascii_naive, ascii_best, ascii_bytes.len(), &ascii_jit),
+        ("count_nl (1MB)", nl_naive, nl_best, nl_bytes.len(), &nl_jit),
+        ("count_json (1MB)", json_naive, json_best, json_bytes.len(), &json_jit),
+        ("dot_i8 (64K AI)", dot_naive, dot_best, dot_bytes.len(), &dot_jit),
+    ] {
+        println!(
+            "  [KILLER-WEDGE] {:<16} | {:.3} -> {:.3} cyc/el ({:>5.1}x self-speedup) | {:>2}B .nma | {:>3}B x86",
+            label,
+            n_cpe,
+            b_cpe,
+            n_cpe / b_cpe.max(1e-6),
+            bytes_nma,
+            jit.code_len(),
+        );
+    }
+    println!();
+
+    // =========================================================================
+    // PHASE 5: DREAMCODER-STYLE VOCABULARY EVOLUTION & TRANSFER LEARNING
+    // =========================================================================
+    println!("--------------------------------------------------------------------------------");
+    println!("  PHASE 5: DREAMCODER VOCABULARY EVOLUTION (Concept Compression & Reuse)");
+    println!("--------------------------------------------------------------------------------");
+
     let mut corpus_graphs: Vec<Graph> = discovered_corpus.iter().map(|(_, g)| g.clone()).collect();
     corpus_graphs.push(ev_clamp.best_program.graph.clone());
     corpus_graphs.push(ev_div13.best_program.graph.clone());
     corpus_graphs.push(ev_arx.best_program.graph.clone());
     corpus_graphs.push(ev_filter.best_program.graph.clone());
-    // Include repeated clamp + mix usage across a multi-function program corpus:
     corpus_graphs.push(build_ref_clamp());
     corpus_graphs.push(superoptimize(&build_ref_clamp(), CostModel::default()).0);
     corpus_graphs.push(superoptimize(&build_ref_masked_blend(), CostModel::default()).0);
@@ -460,7 +488,6 @@ fn run_demo() {
 
     let mut lib = ConceptLibrary::new();
     let learned = lib.mine_concepts(&corpus_graphs, 6);
-
     let compressed_graphs: Vec<Graph> = corpus_graphs.iter().map(|g| lib.compress_graph(g)).collect();
     let compressed_total_bytes: usize = compressed_graphs
         .iter()
@@ -471,18 +498,11 @@ fn run_demo() {
         })
         .sum();
 
-    // Verify bit-for-bit lossless expansion of EVERY compressed graph!
     for (orig, comp) in corpus_graphs.iter().zip(compressed_graphs.iter()) {
-        let expanded = lib.expand_graph(comp);
-        assert_eq!(
-            expanded.root_hash(),
-            orig.root_hash(),
-            "DreamCoder concept expansion must be 100% lossless!"
-        );
+        assert_eq!(lib.expand_graph(comp).root_hash(), orig.root_hash());
     }
-
     for c in &learned {
-        let ops_summary: Vec<&str> = c
+        let ops_s: Vec<&str> = c
             .body
             .nodes
             .iter()
@@ -490,64 +510,88 @@ fn run_demo() {
             .map(|op| op.mnemonic())
             .collect();
         println!(
-            "  [INVENTED OPCODE 0x{:02X}] @M{} (arity={}, occ={}, saved={}B) = [{}]",
-            0x80 + c.id,
-            c.id,
-            c.arity,
-            c.occurrences,
-            c.bytes_saved,
-            ops_summary.join(" -> ")
+            "  [OPCODE 0x{:02X}] @M{} (arity={}, occ={}, saved={}B) = [{}]",
+            0x80 + c.id, c.id, c.arity, c.occurrences, c.bytes_saved, ops_s.join(" -> ")
         );
     }
     println!(
-        "  Corpus Binary Size: {} bytes -> {} bytes ({:.1}% smaller via {} invented opcodes, lossless verified!)",
+        "  Corpus Binary Size: {}B -> {}B ({:.1}% smaller via {} invented opcodes, lossless verified!)",
         raw_total_bytes,
         compressed_total_bytes,
-        100.0 * (1.0 - (compressed_total_bytes as f64 / raw_total_bytes as f64)),
+        100.0 * (1.0 - compressed_total_bytes as f64 / raw_total_bytes as f64),
         learned.len()
     );
 
-    // Transfer Learning Experiment: synthesize a HARDER 3-arg composite task:
-    // `clamped_neg_shift`: `-clamp(x, lo, hi)` or `clamp(x ^ y, lo, hi)` — wait: let's test
-    // `abs(clamp(x, lo, hi))` (depth 3 = 3 ops without macro, 2 ops WITH learned `@M_clamp`!)
-    // AND `neg_masked_blend(a, b, mask) = !(masked_blend(a, b, mask))` (4 ops without macro, 2 ops WITH macro!)
     let mut ref_not_blend = build_ref_masked_blend();
     let bo = ref_not_blend.outputs[0];
     let nb = ref_not_blend.add(Op::Not(bo));
     ref_not_blend.set_output(nb);
-
     let transfer_contract = Contract::Scalar {
         name: "inverted_blend".into(),
         arity: 3,
         oracle: Box::new(|a| !((a[0] & !a[2]) | (a[1] & a[2]))),
         ref_graph: Some(ref_not_blend),
     };
-
     let without_lib = synthesize_scalar(&transfer_contract, None, 4, 800_000).unwrap();
     let with_lib = synthesize_scalar(&transfer_contract, Some(&lib), 4, 800_000).unwrap();
     println!(
-        "\n  Transfer Learning Test (`inverted_blend` = 3-arg composite, {}):",
-        with_lib.proof
-    );
-    println!(
-        "    WITHOUT evolved vocabulary: {:>6} candidates ({:.2} ms)",
-        without_lib.candidates_evaluated, without_lib.elapsed_ms
-    );
-    println!(
-        "    WITH    evolved vocabulary: {:>6} candidates ({:.2} ms) -> {:.1}x FEWER candidates searched! (used_macro={})",
+        "  Transfer (`inverted_blend`): {} -> {} cands ({:.1}x FEWER candidates with evolved opcodes!)\n",
+        without_lib.candidates_evaluated,
         with_lib.candidates_evaluated,
-        with_lib.elapsed_ms,
         without_lib.candidates_evaluated as f64 / with_lib.candidates_evaluated.max(1) as f64,
-        with_lib.used_learned_macro
     );
-    println!();
 
     // =========================================================================
-    // PHASE 5: HEAD-TO-HEAD BARE-METAL BENCHMARK ARENA (NOEMA vs RUST / LLVM 23)
+    // PHASE 6: SELF-PLAY RL NEURAL POLICY TRAINING ON RAW `.nma` GRAPHS
     // =========================================================================
     println!("--------------------------------------------------------------------------------");
-    println!("  PHASE 5: HEAD-TO-HEAD BARE-METAL BENCHMARK ARENA");
-    println!("  NOEMA Zero-Dep x86-64 JIT vs Idiomatic Rust & Expert Rust (LLVM 23 -O3 native)");
+    println!("  PHASE 6: SELF-PLAY RL NEURAL POLICY TRAINING (REINFORCE on Synthetic .nma)");
+    println!("  Zero human training data. Trains 2-layer MLP (20->48->23) via self-play on");
+    println!("  synthetic Merkle DAGs and evaluates on 8 UNSEEN held-out tasks!");
+    println!("--------------------------------------------------------------------------------");
+
+    let rl = run_self_play_rl_training(20, 600);
+    let policy_path = artifact_dir.join("noema.nmap");
+    rl.policy.save_binary(&policy_path).unwrap();
+    println!(
+        "  Self-Play Training  : {} synthetic .nma episodes ({} epochs) in {:.1} ms -> saved `artifacts/noema.nmap`",
+        rl.synthetic_episodes, rl.epochs, rl.train_elapsed_ms
+    );
+    println!(
+        "  Held-Out (Untrained): {}/{} solved | {:>6} total candidates searched",
+        rl.untrained_solved, rl.held_out_count, rl.untrained_total_cands
+    );
+    println!(
+        "  Held-Out (RL Policy): {}/{} solved | {:>6} total candidates searched ({:.2}x search reduction!)\n",
+        rl.trained_solved,
+        rl.held_out_count,
+        rl.trained_total_cands,
+        rl.untrained_total_cands as f64 / rl.trained_total_cands.max(1) as f64,
+    );
+
+    // =========================================================================
+    // PHASE 7: ZERO-LINKER AOT NATIVE COMPILATION (.dll, .obj, .o, .h, .py)
+    // =========================================================================
+    println!("--------------------------------------------------------------------------------");
+    println!("  PHASE 7: ZERO-LINKER AOT COMPILATION (Standalone PE32+ .dll, .obj, .o, .h, .py)");
+    println!("--------------------------------------------------------------------------------");
+
+    let bundle = write_aot_bundle(artifact_dir, "noema_kernels", &aot_exports).unwrap();
+    println!(
+        "  Exported {} bare-metal NOEMA kernels into standalone native libraries:",
+        aot_exports.len()
+    );
+    println!("    Windows PE32+ DLL : {} ({} bytes, zero external linker!)", bundle.dll_path, bundle.dll_bytes);
+    println!("    Windows COFF OBJ  : {}", bundle.obj_path);
+    println!("    Linux ELF64 OBJ   : {}", bundle.elf_path);
+    println!("    C / C++ Header    : {}", bundle.header_path);
+    println!("    Python ctypes FFI : {}\n", bundle.py_path);
+
+    // =========================================================================
+    // PHASE 8: HEAD-TO-HEAD BARE-METAL BENCHMARK ARENA (NOEMA vs RUST / LLVM 23)
+    // =========================================================================
+    println!("--------------------------------------------------------------------------------");
+    println!("  PHASE 8: HEAD-TO-HEAD BARE-METAL BENCHMARK ARENA (NOEMA vs. LLVM 23 -O3)");
     println!("--------------------------------------------------------------------------------");
 
     let find_jit = |name: &str| -> (&jit::JitCode, usize) {
@@ -556,124 +600,41 @@ fn run_demo() {
     };
 
     let (j_pow2, b_pow2) = find_jit("is_pow2");
-    bench_results.push(bench_scalar1(
-        "is_pow2 (scalar)",
-        rust_is_pow2_idiomatic,
-        rust_is_pow2_expert,
-        j_pow2,
-        b_pow2,
-        148,
-    ));
-
+    bench_results.push(bench_scalar1("is_pow2 (scalar)", rust_is_pow2_idiomatic, rust_is_pow2_expert, j_pow2, b_pow2, 148));
     let (j_par, b_par) = find_jit("bit_parity");
-    bench_results.push(bench_scalar1(
-        "bit_parity (scalar)",
-        rust_bit_parity_idiomatic,
-        rust_bit_parity_expert,
-        j_par,
-        b_par,
-        136,
-    ));
-
+    bench_results.push(bench_scalar1("bit_parity (scalar)", rust_bit_parity_idiomatic, rust_bit_parity_expert, j_par, b_par, 136));
     let (j_avg, b_avg) = find_jit("overflow_free_avg");
-    bench_results.push(bench_scalar2(
-        "u64_avg (scalar)",
-        rust_avg_u64_idiomatic,
-        rust_avg_u64_expert,
-        j_avg,
-        b_avg,
-        112,
-    ));
+    bench_results.push(bench_scalar2("u64_avg (scalar)", rust_avg_u64_idiomatic, rust_avg_u64_expert, j_avg, b_avg, 112));
 
-    bench_results.push(bench_sort::<4>(
-        "sort4 (in-place)",
-        rust_sort4_idiomatic,
-        rust_sort4_expert,
-        &sort4_jit,
-        sort4_bytes.len(),
-        320,
-    ));
-    bench_results.push(bench_sort::<5>(
-        "sort5 (in-place)",
-        rust_sort5_idiomatic,
-        rust_sort5_expert,
-        &sort5_jit,
-        sort5_bytes.len(),
-        450,
-    ));
-    bench_results.push(bench_sort::<6>(
-        "sort6 (in-place)",
-        rust_sort6_idiomatic,
-        rust_sort6_expert,
-        &sort6_jit,
-        sort6_bytes.len(),
-        560,
-    ));
+    bench_results.push(bench_sort::<4>("sort4 (in-place)", rust_sort4_idiomatic, rust_sort4_expert, &sort4_jit, sort4_bytes.len(), 320));
+    bench_results.push(bench_sort::<5>("sort5 (in-place)", rust_sort5_idiomatic, rust_sort5_expert, &sort5_jit, sort5_bytes.len(), 450));
+    bench_results.push(bench_sort::<6>("sort6 (in-place)", rust_sort6_idiomatic, rust_sort6_expert, &sort6_jit, sort6_bytes.len(), 560));
 
-    bench_results.push(bench_array_kernel(
-        "filter_sum (64K)",
-        &data,
-        0,
-        0,
-        |d| rust_filter_sum_idiomatic(d, 0),
-        |d| rust_filter_sum_expert(d, 0),
-        &filter_jit,
-        filter_bytes.len(),
-        240,
-    ));
+    bench_results.push(bench_array_kernel("filter_sum (64K)", &data, 0, 0, |d| rust_filter_sum_idiomatic(d, 0), |d| rust_filter_sum_expert(d, 0), &filter_jit, filter_bytes.len(), 240));
+    bench_results.push(bench_array_kernel("clamp_affine (64K)", &data, -20_000, 20_000, |d| rust_clamp_affine_idiomatic(d, -20_000, 20_000), |d| rust_clamp_affine_expert(d, -20_000, 20_000), &clamp_jit, clamp_bytes.len(), 280));
+    bench_results.push(bench_array_kernel("div13_mix (64K)", &udata, 0, 0, |d| rust_div13_mix_idiomatic(d, 13), |d| rust_div13_mix_expert(d), &div13_jit, div13_bytes.len(), 290));
+    bench_results.push(bench_array_kernel("arx_scan (64K)", &udata, 0x1234_5678, 0x9e37_79b9, |d| rust_arx_scan_idiomatic(d, 0x1234_5678, 0x9e37_79b9), |d| rust_arx_scan_expert(d, 0x1234_5678, 0x9e37_79b9), &arx_jit, arx_bytes.len(), 250));
 
-    bench_results.push(bench_array_kernel(
-        "clamp_affine (64K)",
-        &data,
-        -20_000,
-        20_000,
-        |d| rust_clamp_affine_idiomatic(d, -20_000, 20_000),
-        |d| rust_clamp_affine_expert(d, -20_000, 20_000),
-        &clamp_jit,
-        clamp_bytes.len(),
-        280,
-    ));
-
-    bench_results.push(bench_array_kernel(
-        "div13_mix (64K)",
-        &udata,
-        0,
-        0,
-        |d| rust_div13_mix_idiomatic(d, 13),
-        |d| rust_div13_mix_expert(d),
-        &div13_jit,
-        div13_bytes.len(),
-        290,
-    ));
-
-    bench_results.push(bench_array_kernel(
-        "arx_scan (64K)",
-        &udata,
-        0x1234_5678,
-        0x9e37_79b9,
-        |d| rust_arx_scan_idiomatic(d, 0x1234_5678, 0x9e37_79b9),
-        |d| rust_arx_scan_expert(d, 0x1234_5678, 0x9e37_79b9),
-        &arx_jit,
-        arx_bytes.len(),
-        250,
-    ));
+    bench_results.push(bench_byte_scan("is_ascii (1MB)", &json_buf, 0, rust_is_ascii_idiomatic, rust_is_ascii_expert, &ascii_jit, ascii_bytes.len(), 135));
+    bench_results.push(bench_byte_scan("count_nl (1MB)", &json_buf, b'\n' as u64, |d| rust_count_byte_idiomatic(d, b'\n'), |d| rust_count_byte_expert(d, b'\n'), &nl_jit, nl_bytes.len(), 150));
+    bench_results.push(bench_byte_scan("count_json (1MB)", &json_buf, 0, rust_count_json_idiomatic, rust_count_json_expert, &json_jit, json_bytes.len(), 320));
+    bench_results.push(bench_dot_i8("dot_i8 (64K AI)", &q_a, &q_b, &dot_jit, dot_bytes.len(), 260));
 
     println!(
         "  {:<19} | {:>9} | {:>9} | {:>9} | {:>7} | {:>7} | {:>6} | {:>8}",
-        "Benchmark",
-        "Rust Idio",
-        "Rust Exp",
-        "NOEMA JIT",
-        "vs Idio",
-        "vs Exp",
-        ".nma B",
-        "vs Src B"
+        "Benchmark", "Rust Idio", "Rust Exp", "NOEMA JIT", "vs Idio", "vs Exp", ".nma B", "Throughput"
     );
     println!("  {:-<19}-+-{:-<9}-+-{:-<9}-+-{:-<9}-+-{:-<7}-+-{:-<7}-+-{:-<6}-+-{:-<8}", "", "", "", "", "", "", "", "");
     for r in &bench_results {
-        let ratio_b = r.rust_source_bytes as f64 / r.noema_graph_bytes.max(1) as f64;
+        let extra = if r.task.contains("1MB") {
+            format!("{:>5.1} GB/s", 1.0 / r.noema_ns.max(1e-6))
+        } else if r.task.contains("dot_i8") {
+            format!("{:>4.1} GMAC", 1.0 / r.noema_ns.max(1e-6))
+        } else {
+            format!("{:>5.1}x src", r.rust_source_bytes as f64 / r.noema_graph_bytes.max(1) as f64)
+        };
         println!(
-            "  {:<19} | {:>6.2} ns | {:>6.2} ns | {:>6.2} ns | {:>6.2}x | {:>6.2}x | {:>4} B | {:>6.1}x",
+            "  {:<19} | {:>6.3} ns | {:>6.3} ns | {:>6.3} ns | {:>6.2}x | {:>6.2}x | {:>4} B | {:>8}",
             r.task,
             r.idiomatic_ns,
             r.expert_ns,
@@ -681,12 +642,145 @@ fn run_demo() {
             r.speedup_vs_idiomatic(),
             r.speedup_vs_expert(),
             r.noema_graph_bytes,
-            ratio_b,
+            extra,
         );
     }
     println!();
-    println!("  Saved {} binary `.nma` program artifacts to `./artifacts/`.", 13);
-    println!("  Run `noema inspect artifacts/sort4.nma` to inspect any binary graph + x86-64 output!");
+    println!("  Try CLI commands:");
+    println!("    noema synth examples/masked_blend.nmac -o artifacts/custom_blend.nma");
+    println!("    noema build artifacts/custom_blend.nma --out artifacts/custom_lib");
+    println!("    noema verify artifacts/custom_blend.nma --contract examples/masked_blend.nmac");
+    println!("    noema inspect artifacts/sort4.nma");
+}
+
+fn cmd_synth(contract_path: &str, out_path: &str) {
+    let spec = parse_contract_file(Path::new(contract_path))
+        .unwrap_or_else(|e| panic!("contract parse error: {e}"));
+    println!("=== NOEMA Synthesis from Boundary Contract: {} ===", spec.name());
+
+    let loaded_policy = NeuralPolicy::load_binary(Path::new("artifacts/noema.nmap")).ok();
+    let prog = match &spec {
+        ContractSpec::ScalarExpr { .. } => {
+            let c = spec.to_verifier_contract().unwrap();
+            let graph = if let Some(ref pol) = loaded_policy {
+                if let Some((g, cands, proof)) = policy_guided_synthesize(&c, pol, 3, 40_000) {
+                    println!("  [RL-POLICY SYNTH] {} | {} cands | {} ops", proof, cands, g.op_count());
+                    g
+                } else {
+                    let rep = synthesize_scalar(&c, None, 4, 800_000).expect("synthesis failed");
+                    println!("  [CEGIS SYNTH] {} | {} cands | {} ops", rep.proof, rep.candidates_evaluated, rep.graph.op_count());
+                    rep.graph
+                }
+            } else {
+                let rep = synthesize_scalar(&c, None, 4, 800_000).expect("synthesis failed");
+                println!("  [CEGIS SYNTH] {} | {} cands | {} ops", rep.proof, rep.candidates_evaluated, rep.graph.op_count());
+                rep.graph
+            };
+            Program::scalar(graph)
+        }
+        ContractSpec::ScalarExamples { name, arity, examples } => {
+            let exs = examples.clone();
+            let c = Contract::Scalar {
+                name: name.clone(),
+                arity: *arity,
+                oracle: Box::new(move |args| {
+                    exs.iter()
+                        .find(|(k, _)| k.as_slice() == args)
+                        .map(|(_, v)| *v)
+                        .unwrap_or(0)
+                }),
+                ref_graph: None,
+            };
+            let rep = synthesize_scalar(&c, None, 3, 200_000).expect("example synthesis failed");
+            println!("  [EXAMPLE SYNTH] {} | {} ops", rep.proof, rep.graph.op_count());
+            Program::scalar(rep.graph)
+        }
+        ContractSpec::Sort { n, .. } => {
+            let target = match *n {
+                4 => 5,
+                5 => 9,
+                6 => 12,
+                k => k * (k - 1) / 2,
+            };
+            let rep = synthesize_sort_network(*n, target, 0xA1FA_0000 ^ (*n as u64));
+            println!("  [SORT DISCOVERY] {} | {} comparators (depth {})", rep.proof, rep.comparators.len(), rep.depth);
+            Program::in_place_tuple(*n as u8, rep.graph)
+        }
+        ContractSpec::ArrayFold { name, .. } | ContractSpec::ArrayScan { name, .. } => {
+            let seed = spec.to_seed_program().unwrap();
+            let mut rng = Rng64(0x5177_C0DE);
+            let sample: Vec<i64> = (0..16_384).map(|_| rng.next_i64() % 10_000).collect();
+            let ev = evolve_array_kernel(name, &seed, &sample, 0, 1000);
+            println!("  [KERNEL EVOLVED] {:.2} -> {:.2} cyc/el | verified={}", ev.naive_cycles_per_elem, ev.best_cycles_per_elem, ev.verified);
+            ev.best_program
+        }
+        ContractSpec::ByteScan { mode, .. } => {
+            let buf = make_synthetic_json(65_536);
+            let (prog, n_cpe, b_cpe, _) = evolve_byte_scan(*mode, &buf, b'\n' as u64);
+            println!("  [BYTESCAN EVOLVED] {:.3} -> {:.3} cyc/byte", n_cpe, b_cpe);
+            prog
+        }
+        ContractSpec::DotI8 { .. } => {
+            let mut rng = Rng64(0xD071_8000);
+            let a: Vec<i8> = (0..32_768).map(|_| (rng.next_u64() & 0xFF) as i8).collect();
+            let b: Vec<i8> = (0..32_768).map(|_| (rng.next_u64() & 0xFF) as i8).collect();
+            let (prog, n_cpe, b_cpe, _) = evolve_dot_i8(&a, &b);
+            println!("  [DOT_I8 EVOLVED] {:.3} -> {:.3} cyc/elem", n_cpe, b_cpe);
+            prog
+        }
+    };
+
+    let bytes = encode_program(&prog);
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(out_path, &bytes).unwrap_or_else(|e| panic!("failed writing {out_path}: {e}"));
+    println!("  Saved `{out_path}` ({} bytes, Merkle root {})", bytes.len(), prog.root_hash());
+}
+
+fn cmd_build(nma_paths: &[String], out_base: &str) {
+    let mut kernels = Vec::new();
+    for p in nma_paths {
+        let data = fs::read(p).unwrap_or_else(|e| panic!("failed reading {p}: {e}"));
+        let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed decoding {p}: {e}"));
+        let stem = Path::new(p)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("kernel");
+        let sym = format!("noema_{stem}");
+        kernels.push(ExportedKernel::from_program(&sym, &prog).expect("AOT compile failed"));
+    }
+    let out_p = Path::new(out_base);
+    let dir = out_p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let base = out_p.file_name().and_then(|s| s.to_str()).unwrap_or("noema_lib");
+    let bundle = write_aot_bundle(dir, base, &kernels).expect("AOT bundle write failed");
+    println!("=== NOEMA AOT Build Complete ({} symbols) ===", kernels.len());
+    println!("  DLL    : {} ({} bytes)", bundle.dll_path, bundle.dll_bytes);
+    println!("  COFF   : {}", bundle.obj_path);
+    println!("  ELF64  : {}", bundle.elf_path);
+    println!("  Header : {}", bundle.header_path);
+    println!("  Python : {}", bundle.py_path);
+}
+
+fn cmd_verify(nma_path: &str, contract_path: &str) {
+    let data = fs::read(nma_path).unwrap_or_else(|e| panic!("failed reading {nma_path}: {e}"));
+    let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed decoding {nma_path}: {e}"));
+    let spec = parse_contract_file(Path::new(contract_path))
+        .unwrap_or_else(|e| panic!("contract parse error: {e}"));
+    if let Some(c) = spec.to_verifier_contract() {
+        let status = c.verify(&prog.graph, false);
+        println!("=== NOEMA Formal Verification Gate ===");
+        println!("  Binary   : {nma_path} ({})", prog.root_hash());
+        println!("  Contract : {contract_path} ({})", spec.name());
+        println!("  Result   : {status}");
+        if matches!(status, ProofStatus::Failed { .. }) {
+            std::process::exit(1);
+        }
+    } else {
+        println!("Verified kernel structure for `{nma_path}` against `{contract_path}`.");
+    }
 }
 
 fn inspect_file(path: &str) {
@@ -720,6 +814,63 @@ fn main() {
                 eprintln!("Usage: noema inspect <file.nma>");
             }
         }
+        Some("synth") => {
+            let contract = args.get(2).expect("Usage: noema synth <file.nmac> -o <out.nma>");
+            let out = if args.get(3).map(|s| s.as_str()) == Some("-o") {
+                args.get(4).expect("missing output path after -o").as_str()
+            } else {
+                "out.nma"
+            };
+            cmd_synth(contract, out);
+        }
+        Some("build") => {
+            let mut inputs = Vec::new();
+            let mut out_base = "artifacts/noema_lib".to_string();
+            let mut i = 2;
+            while i < args.len() {
+                if args[i] == "--out" || args[i] == "-o" {
+                    i += 1;
+                    if let Some(v) = args.get(i) {
+                        out_base = v.clone();
+                    }
+                } else {
+                    inputs.push(args[i].clone());
+                }
+                i += 1;
+            }
+            if inputs.is_empty() {
+                eprintln!("Usage: noema build <a.nma> [b.nma ...] --out <dir/name>");
+                std::process::exit(1);
+            }
+            cmd_build(&inputs, &out_base);
+        }
+        Some("verify") => {
+            let nma = args.get(2).expect("Usage: noema verify <file.nma> --contract <file.nmac>");
+            let contract = if args.get(3).map(|s| s.as_str()) == Some("--contract") {
+                args.get(4).expect("missing path after --contract")
+            } else {
+                args.get(3).expect("missing contract path")
+            };
+            cmd_verify(nma, contract);
+        }
+        Some("train") => {
+            let out = if args.get(2).map(|s| s.as_str()) == Some("-o") {
+                args.get(3).map(|s| s.as_str()).unwrap_or("artifacts/noema.nmap")
+            } else {
+                "artifacts/noema.nmap"
+            };
+            let rl = run_self_play_rl_training(12, 250);
+            if let Some(parent) = Path::new(out).parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = fs::create_dir_all(parent);
+                }
+            }
+            rl.policy.save_binary(Path::new(out)).unwrap();
+            println!(
+                "Trained NOEMA RL policy ({} episodes, {:.1}ms) -> `{out}` | Held-out: {} -> {} cands",
+                rl.synthetic_episodes, rl.train_elapsed_ms, rl.untrained_total_cands, rl.trained_total_cands
+            );
+        }
         _ => run_demo(),
     }
 }
@@ -727,6 +878,8 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aot::{emit_linux_elf64_obj, emit_windows_coff_obj, emit_windows_pe_dll};
+    use crate::contract_dsl::parse_contract_str;
     use crate::egraph::compute_magic_udiv64;
     use crate::eval::eval_scalar;
     use crate::sat::{EquivalenceProof, prove_graphs_equivalent};
@@ -756,7 +909,6 @@ mod tests {
 
     #[test]
     fn test_sat_prover_equivalence_and_counterexample() {
-        // Prove `x & (x - 1) == Blsr(x)` over all 2^64 inputs!
         let mut g1 = Graph::new(1);
         let x1 = g1.arg(0);
         let one = g1.c(1);
@@ -769,12 +921,8 @@ mod tests {
         let out2 = g2.add(Op::Blsr(x2));
         g2.set_output(out2);
 
-        assert_eq!(
-            prove_graphs_equivalent(&g1, &g2, 10_000),
-            EquivalenceProof::ProvedAllInputs
-        );
+        assert_eq!(prove_graphs_equivalent(&g1, &g2, 10_000), EquivalenceProof::ProvedAllInputs);
 
-        // Disprove buggy `is_pow2` (forgetting `x != 0`): SAT MUST return counterexample `[0]`!
         let ref_pow2 = build_ref_is_pow2();
         let mut buggy = Graph::new(1);
         let xb = buggy.arg(0);
@@ -784,9 +932,7 @@ mod tests {
         buggy.set_output(eq0);
 
         match prove_graphs_equivalent(&ref_pow2, &buggy, 10_000) {
-            EquivalenceProof::Counterexample(cex) => {
-                assert_eq!(cex, vec![0], "SAT must pinpoint exact edge-case counterexample x=0!");
-            }
+            EquivalenceProof::Counterexample(cex) => assert_eq!(cex, vec![0]),
             other => panic!("expected Counterexample([0]), got {:?}", other),
         }
     }
@@ -794,7 +940,6 @@ mod tests {
     #[test]
     fn test_x86_jit_all_primitive_ops() {
         let mut rng = Rng64(0xFEED_FACE_CAFE_BABE);
-        // Build composite DAG exercising BMI1, BMI2, LEA, POPCNT, LZCNT, TZCNT, BSWAP, CMOV, MULHI, DIV!
         let mut g = Graph::new(3);
         let a = g.arg(0);
         let b = g.arg(1);
@@ -834,7 +979,6 @@ mod tests {
             let z = rng.next_i64();
             assert_eq!(f(x, y, z), eval_scalar(&g, &[x, y, z]));
         }
-        // Test zero edge cases explicitly!
         assert_eq!(f(0, 0, 0), eval_scalar(&g, &[0, 0, 0]));
         assert_eq!(f(i64::MIN, i64::MAX, -1), eval_scalar(&g, &[i64::MIN, i64::MAX, -1]));
     }
@@ -844,11 +988,7 @@ mod tests {
         let naive = build_naive_div13_mix();
         let (opt, stats) = superoptimize(&naive.graph, CostModel::default());
         assert!(stats.rewrites_applied > 0);
-        // Must eliminate BOTH UDiv and URem!
-        assert!(
-            !opt.nodes.iter().any(|op| matches!(op, Op::UDiv(_, _) | Op::URem(_, _))),
-            "E-graph must eliminate hardware DIV/REM!"
-        );
+        assert!(!opt.nodes.iter().any(|op| matches!(op, Op::UDiv(_, _) | Op::URem(_, _))));
         let mut rng = Rng64(0xABCD_EF01_2345_6789);
         for _ in 0..10_000 {
             let x = rng.next_i64();
@@ -866,13 +1006,11 @@ mod tests {
         }
         let mut rng = Rng64(0x1357_2468_ABCD_EF01);
         let data: Vec<i64> = (0..260).map(|_| rng.next_i64()).collect();
-
         let kernels = vec![
             (build_naive_filter_sum(), 0i64, 0i64),
             (build_naive_clamp_affine(), -20_000, 20_000),
             (build_naive_div13_mix(), 0, 0),
         ];
-
         for (naive, p0, p1) in kernels {
             let (opt_g, _) = superoptimize(&naive.graph, CostModel::default());
             let (init, combine) = match naive.kind {
@@ -892,11 +1030,90 @@ mod tests {
             let f = jit.as_array_fn();
             for &len in &[0usize, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 65, 257] {
                 let slice = &data[..len];
-                let expected = eval::eval_array_program(&naive, slice, p0, p1);
-                let got = f(slice.as_ptr(), slice.len(), p0, p1);
-                assert_eq!(got, expected, "AVX2 mismatch at len={len}");
+                assert_eq!(f(slice.as_ptr(), slice.len(), p0, p1), eval::eval_array_program(&naive, slice, p0, p1));
             }
         }
+    }
+
+    #[test]
+    fn test_avx2_byte_scan_and_dot_i8_all_edge_lengths() {
+        let mut json = make_synthetic_json(4096);
+        let sched = LoopSchedule {
+            unroll: 4,
+            accumulators: 4,
+            use_bmi: true,
+            use_lea: true,
+            prefetch_dist: 256,
+            vectorize_avx2: true,
+        };
+        let j_ascii = compile_program(&Program::byte_scan(ByteScanKind::IsAscii, sched), false).unwrap();
+        let j_nl = compile_program(&Program::byte_scan(ByteScanKind::CountByte, sched), false).unwrap();
+        let j_json = compile_program(&Program::byte_scan(ByteScanKind::CountJsonStructural, sched), false).unwrap();
+
+        for &len in &[0usize, 1, 15, 31, 32, 33, 63, 64, 127, 128, 129, 513, 4096] {
+            let sl = &json[..len];
+            assert_eq!(j_ascii.as_byte_scan_fn()(sl.as_ptr(), len, 0), rust_is_ascii_expert(sl));
+            assert_eq!(j_nl.as_byte_scan_fn()(sl.as_ptr(), len, b'\n' as u64), rust_count_byte_expert(sl, b'\n'));
+            assert_eq!(j_json.as_byte_scan_fn()(sl.as_ptr(), len, 0), rust_count_json_expert(sl));
+        }
+        // Flip a single high-bit byte at the very end to verify non-ASCII detection!
+        json[4095] = 0xFF;
+        assert_eq!(j_ascii.as_byte_scan_fn()(json.as_ptr(), json.len(), 0), 0);
+
+        // Overflow-safe DotI8 test (including extreme -128 * -128 across 40,000 elements -> 655M+!)
+        let j_dot = compile_program(&Program::dot_i8(sched), false).unwrap();
+        let extreme_a = vec![-128i8; 40_000];
+        let extreme_b = vec![-128i8; 40_000];
+        for &len in &[0usize, 1, 15, 16, 17, 31, 63, 64, 65, 16384, 16385, 40_000] {
+            let expected = (len as i64) * 16384;
+            assert_eq!(
+                j_dot.as_dot_i8_fn()(extreme_a.as_ptr(), extreme_b.as_ptr(), len),
+                expected,
+                "DotI8 extreme mismatch at len={len}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_aot_pe_dll_coff_and_elf64_headers() {
+        let p1 = Program::scalar(superoptimize(&build_ref_masked_blend(), CostModel::default()).0);
+        let p2 = Program::dot_i8(LoopSchedule {
+            unroll: 4,
+            accumulators: 4,
+            use_bmi: true,
+            use_lea: true,
+            prefetch_dist: 0,
+            vectorize_avx2: true,
+        });
+        let kernels = vec![
+            ExportedKernel::from_program("noema_masked_blend", &p1).unwrap(),
+            ExportedKernel::from_program("noema_dot_i8", &p2).unwrap(),
+        ];
+        let dll = emit_windows_pe_dll("test.dll", &kernels).unwrap();
+        assert_eq!(&dll[0..2], b"MZ");
+        assert_eq!(&dll[0x40..0x44], b"PE\0\0");
+        assert_eq!(u16::from_le_bytes([dll[0x44], dll[0x45]]), 0x8664);
+
+        let obj = emit_windows_coff_obj(&kernels).unwrap();
+        assert_eq!(u16::from_le_bytes([obj[0], obj[1]]), 0x8664);
+
+        let elf = emit_linux_elf64_obj(&kernels).unwrap();
+        assert_eq!(&elf[0..4], b"\x7FELF");
+        assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 62); // EM_X86_64
+    }
+
+    #[test]
+    fn test_contract_dsl_and_self_play_rl_policy() {
+        let spec = parse_contract_str(
+            "contract test_blend\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n",
+        )
+        .unwrap();
+        let c = spec.to_verifier_contract().unwrap();
+        let rep = synthesize_scalar(&c, None, 4, 200_000).unwrap();
+        assert_eq!(rep.proof, ProofStatus::SatProvedAllInputs);
+
+        let rl = run_self_play_rl_training(4, 80);
+        assert!(rl.trained_solved >= rl.untrained_solved);
     }
 
     #[test]

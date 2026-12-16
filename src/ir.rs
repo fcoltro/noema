@@ -599,8 +599,31 @@ impl Default for LoopSchedule {
     }
 }
 
+/// Real-world byte-stream SIMD scanning operations (UTF-8 ASCII fast-path, CSV delimiter, JSON structural).
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(u8)]
+pub enum ByteScanKind {
+    /// Returns 1 if every byte in `ptr[0..len]` is valid 7-bit ASCII (< 0x80), else 0.
+    IsAscii = 0,
+    /// Counts occurrences of `param as u8` (e.g. `\n` or `,`) in `ptr[0..len]`.
+    CountByte = 1,
+    /// Counts JSON structural tokens `{`, `}`, `[`, `]`, `:`, `,` in `ptr[0..len]` (simdjson-style).
+    CountJsonStructural = 2,
+}
+
+impl ByteScanKind {
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::IsAscii),
+            1 => Some(Self::CountByte),
+            2 => Some(Self::CountJsonStructural),
+            _ => None,
+        }
+    }
+}
+
 /// Complete NOEMA Program Unit (either a pure scalar/tuple graph, an in-place register-tuple
-/// transform like a sorting network, or a structured RVSDG array map-reduce / scan kernel).
+/// transform like a sorting network, an RVSDG array fold/scan, or a SIMD byte/quantized-AI kernel).
 #[derive(Clone, Debug)]
 pub enum ProgramKind {
     /// Pure scalar function: `(a0, a1, ...) -> r0`
@@ -617,6 +640,15 @@ pub enum ProgramKind {
     /// Sequential stateful fold over `(ptr: *const i64, len: usize, init_state: i64, p0: i64) -> i64`.
     /// `graph` has `Arg(0)=state`, `Arg(1)=element`, `Arg(2)=p0`.
     ArrayScan {
+        schedule: LoopSchedule,
+    },
+    /// High-throughput byte-stream scanner over `(ptr: *const u8, len: usize, param: u64) -> i64`.
+    ByteScan {
+        mode: ByteScanKind,
+        schedule: LoopSchedule,
+    },
+    /// Overflow-safe quantized AI int8 dot product over `(a: *const i8, b: *const i8, len: usize) -> i64`.
+    DotI8 {
         schedule: LoopSchedule,
     },
 }
@@ -660,13 +692,37 @@ impl Program {
         }
     }
 
+    pub fn byte_scan(mode: ByteScanKind, schedule: LoopSchedule) -> Self {
+        let mut g = Graph::new(1);
+        let a = g.arg(0);
+        g.set_output(a);
+        Self {
+            kind: ProgramKind::ByteScan { mode, schedule },
+            graph: g,
+        }
+    }
+
+    pub fn dot_i8(schedule: LoopSchedule) -> Self {
+        let mut g = Graph::new(2);
+        let a = g.arg(0);
+        let b = g.arg(1);
+        let p = g.add(Op::Mul(a, b));
+        g.set_output(p);
+        Self {
+            kind: ProgramKind::DotI8 { schedule },
+            graph: g,
+        }
+    }
+
     pub fn root_hash(&self) -> Hash128 {
-        let kind_tag = match &self.kind {
-            ProgramKind::Scalar => 1u8,
-            ProgramKind::InPlaceTuple { .. } => 2u8,
-            ProgramKind::ArrayFold { .. } => 3u8,
-            ProgramKind::ArrayScan { .. } => 4u8,
+        let (kind_tag, extra) = match &self.kind {
+            ProgramKind::Scalar => (1u8, 0u64),
+            ProgramKind::InPlaceTuple { len } => (2u8, *len as u64),
+            ProgramKind::ArrayFold { .. } => (3u8, 0),
+            ProgramKind::ArrayScan { .. } => (4u8, 0),
+            ProgramKind::ByteScan { mode, .. } => (5u8, *mode as u64),
+            ProgramKind::DotI8 { .. } => (6u8, 0),
         };
-        Hash128::combine(kind_tag, 0, &[self.graph.root_hash()])
+        Hash128::combine(kind_tag, extra, &[self.graph.root_hash()])
     }
 }

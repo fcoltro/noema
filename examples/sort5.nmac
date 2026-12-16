@@ -1,0 +1,5 @@
+# Boundary Contract: Branchless 5-element sorting network
+# Formally verified across all 2^320 possible 64-bit 5-tuples via Knuth's 0-1 Principle.
+contract sort5_fast
+kind sort(5)
+verify zero_one

@@ -1012,3 +1012,123 @@ pub fn evolve_array_kernel(
         elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
     }
 }
+
+/// Hardware-in-the-loop RDTSC schedule evolution for `ByteScan` kernels (scalar vs AVX2 1x/2x/4x).
+pub fn evolve_byte_scan(
+    mode: crate::ir::ByteScanKind,
+    sample_bytes: &[u8],
+    param: u64,
+) -> (Program, f64, f64, usize) {
+    let measure = |prog: &Program| -> (f64, i64) {
+        let jit = compile_program(prog, false).expect("ByteScan JIT failed");
+        let f = jit.as_byte_scan_fn();
+        let res = f(sample_bytes.as_ptr(), sample_bytes.len(), param);
+        let mut trials = [0u64; 9];
+        for t in &mut trials {
+            let c0 = rdtsc_serialized();
+            let r = std::hint::black_box(f(
+                std::hint::black_box(sample_bytes.as_ptr()),
+                sample_bytes.len(),
+                param,
+            ));
+            let c1 = rdtsc_serialized();
+            std::hint::black_box(r);
+            *t = c1.saturating_sub(c0);
+        }
+        trials.sort_unstable();
+        (trials[trials.len() / 2] as f64 / sample_bytes.len() as f64, res)
+    };
+
+    let naive = Program::byte_scan(mode, LoopSchedule::default());
+    let (naive_cpe, expected) = measure(&naive);
+
+    let mut scheds = Vec::new();
+    for &unroll in &[1u8, 2, 4] {
+        for &accs in &[1u8, 2, 4] {
+            if accs > unroll {
+                continue;
+            }
+            for &pf in &[0u16, 256, 512] {
+                scheds.push(LoopSchedule {
+                    unroll,
+                    accumulators: accs,
+                    use_bmi: true,
+                    use_lea: true,
+                    prefetch_dist: pf,
+                    vectorize_avx2: true,
+                });
+            }
+        }
+    }
+
+    let mut best = naive;
+    let mut best_cpe = naive_cpe;
+    for s in &scheds {
+        let cand = Program::byte_scan(mode, *s);
+        let (cpe, got) = measure(&cand);
+        assert_eq!(got, expected, "ByteScan AVX2 mismatch for schedule {:?}", s);
+        if cpe < best_cpe {
+            best_cpe = cpe;
+            best = cand;
+        }
+    }
+    (best, naive_cpe, best_cpe, scheds.len())
+}
+
+/// Hardware-in-the-loop RDTSC schedule evolution for `DotI8` quantized AI dot product!
+pub fn evolve_dot_i8(a: &[i8], b: &[i8]) -> (Program, f64, f64, usize) {
+    let measure = |prog: &Program| -> (f64, i64) {
+        let jit = compile_program(prog, false).expect("DotI8 JIT failed");
+        let f = jit.as_dot_i8_fn();
+        let res = f(a.as_ptr(), b.as_ptr(), a.len());
+        let mut trials = [0u64; 9];
+        for t in &mut trials {
+            let c0 = rdtsc_serialized();
+            let r = std::hint::black_box(f(
+                std::hint::black_box(a.as_ptr()),
+                std::hint::black_box(b.as_ptr()),
+                a.len(),
+            ));
+            let c1 = rdtsc_serialized();
+            std::hint::black_box(r);
+            *t = c1.saturating_sub(c0);
+        }
+        trials.sort_unstable();
+        (trials[trials.len() / 2] as f64 / a.len() as f64, res)
+    };
+
+    let naive = Program::dot_i8(LoopSchedule::default());
+    let (naive_cpe, expected) = measure(&naive);
+
+    let mut scheds = Vec::new();
+    for &unroll in &[1u8, 2, 4] {
+        for &accs in &[1u8, 2, 4] {
+            if accs > unroll {
+                continue;
+            }
+            for &pf in &[0u16, 256, 512] {
+                scheds.push(LoopSchedule {
+                    unroll,
+                    accumulators: accs,
+                    use_bmi: true,
+                    use_lea: true,
+                    prefetch_dist: pf,
+                    vectorize_avx2: true,
+                });
+            }
+        }
+    }
+
+    let mut best = naive;
+    let mut best_cpe = naive_cpe;
+    for s in &scheds {
+        let cand = Program::dot_i8(*s);
+        let (cpe, got) = measure(&cand);
+        assert_eq!(got, expected, "DotI8 AVX2 mismatch for schedule {:?}", s);
+        if cpe < best_cpe {
+            best_cpe = cpe;
+            best = cand;
+        }
+    }
+    (best, naive_cpe, best_cpe, scheds.len())
+}

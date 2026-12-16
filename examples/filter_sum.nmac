@@ -1,0 +1,5 @@
+# Boundary Contract: Branchless conditional filter-sum over 64-bit array
+contract filter_sum_custom
+kind array_fold(add, init=0)
+spec select(p0 < x, x, 0)
+verify fuzz(50000)

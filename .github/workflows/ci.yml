@@ -20,8 +20,25 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run formal verification & bare-metal JIT test suite
+      - name: Run formal verification, AOT, RL policy & bare-metal JIT test suite
         run: cargo test --release -- --nocapture
 
-      - name: Run NOEMA 5-phase discovery & benchmark arena
+      - name: Run NOEMA v0.2 8-phase discovery, RL self-play, AOT & benchmark arena
         run: cargo run --release
+
+      - name: Verify .nmac CLI toolchain (synth -> verify -> build)
+        shell: bash
+        run: |
+          ./target/release/noema synth examples/masked_blend.nmac -o artifacts/ci_blend.nma
+          ./target/release/noema verify artifacts/ci_blend.nma --contract examples/masked_blend.nmac
+          ./target/release/noema build artifacts/ci_blend.nma --out artifacts/ci_lib
+
+      - name: Verify live Python FFI against zero-linker Windows PE32+ DLL
+        if: runner.os == 'Windows'
+        run: python examples/verify_python_ffi.py
+
+      - name: Verify live Python FFI against Linux ELF64 .o linked to .so
+        if: runner.os == 'Linux'
+        run: |
+          cc -shared -o artifacts/libnoema_kernels.so artifacts/noema_kernels.o
+          python3 -c "import ctypes; lib = ctypes.CDLL('./artifacts/libnoema_kernels.so'); lib.noema_is_pow2.argtypes=[ctypes.c_int64]; lib.noema_is_pow2.restype=ctypes.c_int64; assert lib.noema_is_pow2(1024)==1 and lib.noema_is_pow2(1023)==0; a=(ctypes.c_int8*64)(*([3]*64)); b=(ctypes.c_int8*64)(*([-2]*64)); lib.noema_dot_i8.argtypes=[ctypes.POINTER(ctypes.c_int8),ctypes.POINTER(ctypes.c_int8),ctypes.c_size_t]; lib.noema_dot_i8.restype=ctypes.c_int64; assert lib.noema_dot_i8(a,b,64)==-384; print('Linux ELF64 -> .so -> Python FFI OK!')"

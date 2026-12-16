@@ -1,0 +1,6 @@
+# Boundary Contract: Masked bitwise blend
+# NOEMA synthesizes a verified binary graph (.nma) purely from this spec.
+contract masked_blend
+kind scalar(3)
+spec (a & ~c) | (b & c)
+verify sat

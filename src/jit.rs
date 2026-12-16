@@ -174,6 +174,16 @@ impl JitCode {
         unsafe { std::mem::transmute(self.ptr) }
     }
 
+    #[inline]
+    pub fn as_byte_scan_fn(&self) -> extern "C" fn(*const u8, usize, u64) -> i64 {
+        unsafe { std::mem::transmute(self.ptr) }
+    }
+
+    #[inline]
+    pub fn as_dot_i8_fn(&self) -> extern "C" fn(*const i8, *const i8, usize) -> i64 {
+        unsafe { std::mem::transmute(self.ptr) }
+    }
+
     pub fn hex_dump(&self) -> String {
         self.bytes
             .iter()
