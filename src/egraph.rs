@@ -527,6 +527,24 @@ impl EGraph {
                 self.repair(id);
             }
         }
+        self.canonicalize_all_classes();
+    }
+
+    /// Re-canonicalize every e-node across all e-classes so no stale merged EIds ever persist.
+    fn canonicalize_all_classes(&mut self) {
+        let keys: Vec<EId> = self.classes.keys().copied().collect();
+        for cid in keys {
+            if let Some(cl) = self.classes.get_mut(&cid) {
+                let mut seen = HashSet::new();
+                let old = std::mem::take(&mut cl.nodes);
+                for n in old {
+                    let cn = n.canonicalize(&mut self.uf);
+                    if seen.insert(cn.clone()) {
+                        cl.nodes.push(cn);
+                    }
+                }
+            }
+        }
     }
 
     fn repair(&mut self, id: EId) {
@@ -1131,6 +1149,7 @@ impl EGraph {
 
     /// Extract the globally lowest-cost NOEMA Graph from the saturated E-Graph.
     pub fn extract(&mut self, arity: u8, roots: &[EId], cost_model: CostModel) -> Graph {
+        self.canonicalize_all_classes();
         let roots: Vec<EId> = roots.iter().map(|&r| self.find(r)).collect();
 
         // Bottom-up fixed-point minimum cost calculation (handles cycles cleanly).

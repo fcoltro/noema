@@ -360,7 +360,7 @@ fn run_demo() {
     println!("--------------------------------------------------------------------------------");
     println!("  PHASE 3: E-GRAPH SUPEROPTIMIZATION + RDTSC HARDWARE-IN-THE-LOOP EVOLUTION");
     println!("  Eliminates DIV via magic MULHI, fuses x*5+7 into 1-cycle LEA, converts");
-    println!("  branches to CMOV, and benchmarks schedules directly on your i7-12700K CPU.");
+    println!("  branches to CMOV, and benchmarks schedules directly on the host x86-64 CPU.");
     println!("--------------------------------------------------------------------------------");
 
     let mut rng = Rng64(0xCAFE_0000_DEAD_BEEF);
