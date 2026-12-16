@@ -1,10 +1,13 @@
 [package]
 name = "noema"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 license = "MIT"
+readme = "README.md"
 repository = "https://github.com/fcoltro/noema"
-description = "NOEMA: Zero-dependency Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph Superoptimizer, RL Policy & Multi-Target x86-64/ARM64 + CUDA Tensor Core / Vulkan SPIR-V Compiler"
+keywords = ["compiler", "jit", "egraph", "sat", "gpu"]
+categories = ["compilers", "development-tools", "science"]
+description = "NOEMA: Zero-dependency Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph Superoptimizer, Quantized LLM Engine, MCP Server & Multi-Target x86-64/ARM64/CUDA Tensor Core/Vulkan SPIR-V Compiler"
 
 [profile.release]
 opt-level = 3

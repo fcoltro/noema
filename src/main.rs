@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use noema::aot::{ExportedKernel, write_aot_bundle};
-use noema::arm64::{compile_program_arm64, emit_arm64_elf64_obj};
+use noema::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
 use noema::bench::{
     BenchResult, bench_array_kernel, bench_byte_scan, bench_dot_i8, bench_scalar1, bench_scalar2,
     bench_sort, rust_arx_scan_expert, rust_arx_scan_idiomatic, rust_avg_u64_expert,
@@ -27,14 +27,20 @@ use noema::evolution::{
 };
 use noema::gpu_ptx::{
     compile_array_fold_ptx, compile_array_map_f32_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx,
-    compile_gemm_i8_ptx, compile_gemm_i8_tensorcore_ptx,
+    compile_gemm_i8_ptx, compile_gemm_i8_tc_v2_ptx, compile_gemm_w4a8_tensorcore_ptx,
 };
+use noema::gpu_synth::run_gpu_synth_showcase;
 use noema::hetero::{HeteroBenchRow, run_heterogeneous_showcase};
 use noema::ir::{self, ByteScanKind, CombineOp, Graph, LoopSchedule, Op, Program};
 use noema::jit;
 use noema::library::ConceptLibrary;
+use noema::mcp::run_mcp_stdio_server;
 use noema::policy::{NeuralPolicy, policy_guided_synthesize, run_self_play_rl_training};
-use noema::spirv::{compile_array_map_f32_spirv, spirv_words_to_bytes};
+use noema::spirv::{
+    compile_array_fold_spirv, compile_array_map_f32_spirv, compile_gemm_i8_spirv,
+    spirv_words_to_bytes,
+};
+use noema::transformer::{TransformerConfig, run_llm_benchmark};
 use noema::verifier::{Contract, ProofStatus, Rng64, verify_egraph_rewrite};
 use noema::vulkan_rt::VulkanComputeRuntime;
 use noema::x86_64::{CpuCaps, compile_program};
@@ -203,6 +209,62 @@ fn save_nma(dir: &Path, name: &str, prog: &Program) -> Vec<u8> {
     bytes
 }
 
+#[cfg(not(target_arch = "x86_64"))]
+fn run_demo() {
+    println!("================================================================================");
+    println!("  NOEMA v0.5 — Post-Human Binary Graph Language (ARM64 / Apple Silicon Native)");
+    println!("================================================================================");
+    println!(
+        "  Host: {}/{} | Zero external crates | Native AArch64 + 128-bit NEON JIT + Mach-O",
+        std::env::consts::OS,
+        std::env::consts::ARCH
+    );
+
+    // 1. Autonomous CEGIS + 64-bit CDCL SAT synthesis of masked_blend
+    let c_blend = Contract::Scalar {
+        name: "masked_blend".into(),
+        arity: 3,
+        oracle: Box::new(|a| (a[0] & !a[2]) | (a[1] & a[2])),
+        ref_graph: Some(build_ref_masked_blend()),
+    };
+    let rep = synthesize_scalar(&c_blend, None, 5, 40_000).expect("masked_blend synth");
+    let (opt_g, _) = superoptimize(&rep.graph, CostModel::default());
+    let prog = Program::scalar(opt_g);
+    let asm = compile_program_arm64(&prog, false).expect("arm64 compile");
+    println!(
+        "  [1] Synthesized `masked_blend` ({} | {} | {} ARM64 insns)",
+        rep.proof,
+        prog.root_hash().short_hex(),
+        asm.words.len()
+    );
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        let jit = jit::JitCode::from_bytes(asm.to_bytes(), asm.notes).expect("ARM64 MAP_JIT");
+        let f = jit.as_fn3();
+        assert_eq!(f(0xFF00, 0x00FF, 0x0F0F), 0xF00F);
+        println!("  [2] LIVE Native Apple Silicon ARM64 JIT Execution: masked_blend(0xFF00, 0x00FF, 0x0F0F) == 0xF00F [OK]");
+    }
+
+    // 2. Emit artifacts for CLI/CI parity (div13_mix_fold.nma + Mach-O .o!)
+    let _ = fs::create_dir_all("artifacts");
+    let div13_opt = Program::array_fold(
+        0,
+        CombineOp::Add,
+        LoopSchedule::default(),
+        superoptimize(&build_naive_div13_mix().graph, CostModel::default()).0,
+    );
+    let _ = fs::write("artifacts/div13_mix_fold.nma", encode_program(&div13_opt));
+    let macho = emit_arm64_macho_obj("noema_masked_blend", &prog).expect("macho emit");
+    let _ = fs::write("artifacts/noema_masked_blend_arm64.o", &macho);
+    println!("  [3] Emitted Apple Silicon Mach-O 64-bit ARM64 object -> artifacts/noema_masked_blend_arm64.o ({} bytes)", macho.len());
+
+    // 3. Run pure NOEMA W8A8 Quantized Transformer tiny verification natively on ARM64!
+    let cfg = TransformerConfig::tiny_test();
+    let _ = run_llm_benchmark(&cfg, 12);
+}
+
+#[cfg(target_arch = "x86_64")]
 fn run_demo() {
     let caps = CpuCaps::detect();
     println!("================================================================================");
@@ -783,7 +845,41 @@ fn cmd_gpu() {
     }
 }
 
-fn cmd_arm64(nma_path: &str, out_obj: Option<&str>) -> Result<(), String> {
+fn cmd_llm() -> Result<(), String> {
+    let cfg = TransformerConfig::stories_15m();
+    println!("================================================================================");
+    println!("  NOEMA Pure-Graph Quantized W8A8 Transformer LLM Engine (Zero PyTorch / cuBLAS)");
+    println!("================================================================================");
+    println!(
+        "  Architecture : {} layers, dim={}, hidden={}, heads={}, vocab={} ({:.2}M params)",
+        cfg.n_layers,
+        cfg.dim,
+        cfg.hidden_dim,
+        cfg.n_heads,
+        cfg.vocab_size,
+        cfg.param_count() as f64 / 1e6
+    );
+    let rep = run_llm_benchmark(cfg, 64)?;
+    println!("  Autoregressive Decode ({} tokens, KV-cached, RoPE, RMSNorm, SwiGLU):", rep.n_tokens);
+    println!("    CPU Multi-Core AVX2  : {:>7.1} tok/s", rep.cpu_tok_s);
+    if let Some(gt) = rep.gpu_tok_s {
+        println!(
+            "    RTX GPU VRAM (PTX)   : {:>7.1} tok/s ({:.2}x vs multi-core CPU!)",
+            gt,
+            gt / rep.cpu_tok_s
+        );
+        println!(
+            "    CPU vs GPU Parity    : exact_tokens={} | max_logit_diff={:.6}",
+            rep.tokens_exact_match, rep.max_logit_diff
+        );
+    }
+    if let Some(pt) = rep.prefill_tc_tok_s {
+        println!("    RTX Tensor Core Prefill (256-tok batch, all 6 layers): {:>9.0} tok/s!", pt);
+    }
+    Ok(())
+}
+
+fn cmd_arm64(nma_path: &str, out_obj: Option<&str>, macho: bool) -> Result<(), String> {
     let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
     let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
     let asm = compile_program_arm64(&prog, true)?;
@@ -797,22 +893,37 @@ fn cmd_arm64(nma_path: &str, out_obj: Option<&str>) -> Result<(), String> {
     }
     if let Some(out_p) = out_obj {
         let stem = Path::new(nma_path).file_stem().and_then(|s| s.to_str()).unwrap_or("kernel");
-        let elf = emit_arm64_elf64_obj(&format!("noema_{stem}"), &prog)?;
-        fs::write(out_p, &elf).map_err(|e| format!("failed writing {out_p}: {e}"))?;
-        println!("  Wrote ARM64 ELF64 (EM_AARCH64=183) object -> `{out_p}` ({} bytes)", elf.len());
+        let sym = format!("noema_{stem}");
+        if macho {
+            let obj = emit_arm64_macho_obj(&sym, &prog)?;
+            fs::write(out_p, &obj).map_err(|e| format!("failed writing {out_p}: {e}"))?;
+            println!("  Wrote Apple Silicon Mach-O 64-bit ARM64 object -> `{out_p}` ({} bytes, symbol `_{sym}`)", obj.len());
+        } else {
+            let elf = emit_arm64_elf64_obj(&sym, &prog)?;
+            fs::write(out_p, &elf).map_err(|e| format!("failed writing {out_p}: {e}"))?;
+            println!("  Wrote ARM64 ELF64 (EM_AARCH64=183) object -> `{out_p}` ({} bytes, symbol `{sym}`)", elf.len());
+        }
     }
     Ok(())
 }
 
 fn cmd_spirv(nma_path: &str, out_spv: &str) -> Result<(), String> {
-    let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
-    let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
-    let words = compile_array_map_f32_spirv(&prog)?;
+    let (label, words) = if nma_path == "--gemm" {
+        ("GemmI8 (universal SPIR-V 1.0)".to_string(), compile_gemm_i8_spirv())
+    } else {
+        let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
+        let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
+        let w = match &prog.kind {
+            noema::ir::ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_spirv(&prog)?,
+            noema::ir::ProgramKind::ArrayFold { .. } => compile_array_fold_spirv(&prog)?,
+            other => return Err(format!("SPIR-V CLI supports ArrayMapF32, ArrayFold, or --gemm (got {other:?})")),
+        };
+        (format!("`{nma_path}` ({})", prog.root_hash()), w)
+    };
     let bytes = spirv_words_to_bytes(&words);
     fs::write(out_spv, &bytes).map_err(|e| format!("failed writing {out_spv}: {e}"))?;
     println!(
-        "Compiled `{nma_path}` ({}) -> Vulkan SPIR-V 1.0 `{out_spv}` ({} words, {} bytes)",
-        prog.root_hash(),
+        "Compiled {label} -> Vulkan SPIR-V 1.0 `{out_spv}` ({} words, {} bytes)",
         words.len(),
         bytes.len()
     );
@@ -826,8 +937,13 @@ fn cmd_ptx(nma_path: &str, sm_target: &str) -> Result<(), String> {
         return Ok(());
     }
     if nma_path == "--tc" || nma_path == "tc" {
-        println!("// NOEMA Quantized AI GemmI8-TC (NVIDIA Tensor Core mma.sync.aligned.m16n8k32) -> PTX ({sm_target})");
-        print!("{}", compile_gemm_i8_tensorcore_ptx(sm_target));
+        println!("// NOEMA Quantized AI GemmI8-TC-V2 (cp.async Double-Buffered 128x64x64 Tensor Core mma.sync) -> PTX ({sm_target})");
+        print!("{}", compile_gemm_i8_tc_v2_ptx(sm_target));
+        return Ok(());
+    }
+    if nma_path == "--w4a8" || nma_path == "w4a8" {
+        println!("// NOEMA Quantized AI W4A8-TC (4-bit Weight Unpack + Tensor Core mma.sync) -> PTX ({sm_target})");
+        print!("{}", compile_gemm_w4a8_tensorcore_ptx(sm_target));
         return Ok(());
     }
     let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
@@ -1056,6 +1172,12 @@ fn main() {
             cmd_gpu();
             Ok(())
         }
+        Some("gpu-synth") => {
+            run_gpu_synth_showcase();
+            Ok(())
+        }
+        Some("mcp") => run_mcp_stdio_server().map_err(|e| format!("MCP server I/O error: {e}")),
+        Some("llm") => cmd_llm(),
         Some("ptx") => match args.get(2) {
             Some(nma) => {
                 let sm = args.get(3).map(|s| s.as_str()).unwrap_or("sm_89");
@@ -1065,14 +1187,21 @@ fn main() {
         },
         Some("arm64") => match args.get(2) {
             Some(nma) => {
-                let out = if args.get(3).map(|s| s.as_str()) == Some("-o") {
-                    args.get(4).map(|s| s.as_str())
-                } else {
-                    None
-                };
-                cmd_arm64(nma, out)
+                let mut macho = false;
+                let mut out: Option<&str> = None;
+                let mut i = 3;
+                while i < args.len() {
+                    if args[i] == "--macho" {
+                        macho = true;
+                    } else if args[i] == "-o" || args[i] == "--out" {
+                        i += 1;
+                        out = args.get(i).map(|s| s.as_str());
+                    }
+                    i += 1;
+                }
+                cmd_arm64(nma, out, macho)
             }
-            None => Err("Usage: noema arm64 <file.nma> [-o out.o]".into()),
+            None => Err("Usage: noema arm64 <file.nma> [--macho] [-o out.o]".into()),
         },
         Some("spirv") => match args.get(2) {
             Some(nma) => {
@@ -1123,6 +1252,7 @@ mod tests {
     use noema::contract_dsl::parse_contract_str;
     use noema::egraph::compute_magic_udiv64;
     use noema::eval::{self, eval_array_filter, eval_map_f32, eval_scalar};
+    use noema::gpu_ptx::compile_gemm_i8_tensorcore_ptx;
     use noema::module::NoemaModule;
     use noema::runtime::{BackendRoute, Engine};
     use noema::sat::{EquivalenceProof, prove_graphs_equivalent};
@@ -1181,6 +1311,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_x86_jit_all_primitive_ops() {
         let mut rng = Rng64(0xFEED_FACE_CAFE_BABE);
@@ -1279,6 +1410,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_avx2_byte_scan_and_dot_i8_all_edge_lengths() {
         let mut json = make_synthetic_json(4096);
@@ -1539,6 +1671,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
     #[test]
     fn test_x86_register_spill_stress() {
         // Build a wide DAG with 28 simultaneously live values to force heavy stack spilling (>16 spills!)
@@ -1674,22 +1807,31 @@ mod tests {
         assert!(ptx.contains("fma.rn.f32"));
         assert!(ptx.contains("sqrt.rn.f32"));
 
-        // AVX2/FMA3 JIT across all edge lengths
+        // Native host JIT across all edge lengths (x86-64 AVX2/FMA3 or Apple Silicon ARM64 NEON!)
+        #[cfg(target_arch = "x86_64")]
         let jit = compile_program(&prog, false).unwrap();
-        let f = jit.as_map_f32_fn();
-        let input: Vec<f32> = (0..260).map(|i| (i as f32 - 130.0) * 0.13).collect();
-        for &len in &[0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
-            let mut got = vec![0.0f32; len];
-            let mut exp = vec![0.0f32; len];
-            f(input.as_ptr(), got.as_mut_ptr(), len, 1.75);
-            eval_map_f32(&prog, &input[..len], &mut exp, 1.75);
-            for i in 0..len {
-                assert!(
-                    (got[i] - exp[i]).abs() <= 1e-5,
-                    "ArrayMapF32 mismatch len={len} i={i}: got={} exp={}",
-                    got[i],
-                    exp[i]
-                );
+        #[cfg(target_arch = "aarch64")]
+        let jit = {
+            let asm = compile_program_arm64(&prog, false).unwrap();
+            jit::JitCode::from_bytes(asm.to_bytes(), asm.notes).unwrap()
+        };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let f = jit.as_map_f32_fn();
+            let input: Vec<f32> = (0..260).map(|i| (i as f32 - 130.0) * 0.13).collect();
+            for &len in &[0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
+                let mut got = vec![0.0f32; len];
+                let mut exp = vec![0.0f32; len];
+                f(input.as_ptr(), got.as_mut_ptr(), len, 1.75);
+                eval_map_f32(&prog, &input[..len], &mut exp, 1.75);
+                for i in 0..len {
+                    assert!(
+                        (got[i] - exp[i]).abs() <= 1e-5,
+                        "ArrayMapF32 mismatch len={len} i={i}: got={} exp={}",
+                        got[i],
+                        exp[i]
+                    );
+                }
             }
         }
     }
@@ -1768,16 +1910,25 @@ mod tests {
 
         let prog = Program::scalar(composed.compact());
         let h_comp = module.insert(Some("blend_then_clear_lsb"), prog.clone()).unwrap();
+        #[cfg(target_arch = "x86_64")]
         let jit = compile_program(&prog, false).unwrap();
-        let f = jit.as_fn3();
-        let mut rng = Rng64(0xC0DE_4444_1234_5678);
-        for _ in 0..1000 {
-            let x = rng.next_i64();
-            let y = rng.next_i64();
-            let z = rng.next_i64();
-            let bl = (x & !z) | (y & z);
-            let exp = ((bl as u64) & (bl as u64).wrapping_sub(1)) as i64;
-            assert_eq!(f(x, y, z), exp);
+        #[cfg(target_arch = "aarch64")]
+        let jit = {
+            let asm = compile_program_arm64(&prog, false).unwrap();
+            jit::JitCode::from_bytes(asm.to_bytes(), asm.notes).unwrap()
+        };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let f = jit.as_fn3();
+            let mut rng = Rng64(0xC0DE_4444_1234_5678);
+            for _ in 0..1000 {
+                let x = rng.next_i64();
+                let y = rng.next_i64();
+                let z = rng.next_i64();
+                let bl = (x & !z) | (y & z);
+                let exp = ((bl as u64) & (bl as u64).wrapping_sub(1)) as i64;
+                assert_eq!(f(x, y, z), exp);
+            }
         }
 
         // Round-trip `.nmam` binary module bundle & verify tamper detection!
@@ -1804,8 +1955,6 @@ mod tests {
         let bytes = encode_program(&prog);
         assert_eq!(decode_program(&bytes).unwrap().root_hash(), prog.root_hash());
 
-        let jit = compile_program(&prog, false).unwrap();
-        let f = jit.as_array_filter_fn();
         let mut rng = Rng64(0xF117_E400_CAFE_BABE);
         let data: Vec<i64> = (0..4096).map(|_| rng.next_i64() % 1000).collect();
 
@@ -1821,25 +1970,30 @@ mod tests {
             MemorySafetyProof::Violated(_)
         ));
 
-        // Verify bit-exact disjoint compaction across all edge lengths
-        for &len in &[0usize, 1, 2, 3, 7, 15, 31, 64, 513, 4096] {
-            let mut got = vec![0i64; len.max(1)];
-            let mut exp = vec![0i64; len.max(1)];
-            let got_n = f(data.as_ptr(), got.as_mut_ptr(), len, 0);
-            let exp_n = eval_array_filter(&prog, &data[..len], &mut exp, 0);
-            assert_eq!(got_n, exp_n);
-            assert_eq!(&got[..got_n], &exp[..exp_n]);
-        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let jit = compile_program(&prog, false).unwrap();
+            let f = jit.as_array_filter_fn();
+            // Verify bit-exact disjoint compaction across all edge lengths
+            for &len in &[0usize, 1, 2, 3, 7, 15, 31, 64, 513, 4096] {
+                let mut got = vec![0i64; len.max(1)];
+                let mut exp = vec![0i64; len.max(1)];
+                let got_n = f(data.as_ptr(), got.as_mut_ptr(), len, 0);
+                let exp_n = eval_array_filter(&prog, &data[..len], &mut exp, 0);
+                assert_eq!(got_n, exp_n);
+                assert_eq!(&got[..got_n], &exp[..exp_n]);
+            }
 
-        // Verify monotone IN-PLACE compaction (`out_ptr == in_ptr`) works cleanly!
-        let mut inplace = data.clone();
-        assert_eq!(
-            ok_contract.prove_call(inplace.as_ptr(), inplace.as_mut_ptr()),
-            MemorySafetyProof::ProvedZeroOob
-        );
-        let in_n = f(inplace.as_ptr(), inplace.as_mut_ptr(), inplace.len(), 0);
-        let expected_vec: Vec<i64> = data.iter().copied().filter(|&v| v > 0).collect();
-        assert_eq!(&inplace[..in_n], expected_vec.as_slice());
+            // Verify monotone IN-PLACE compaction (`out_ptr == in_ptr`) works cleanly!
+            let mut inplace = data.clone();
+            assert_eq!(
+                ok_contract.prove_call(inplace.as_ptr(), inplace.as_mut_ptr()),
+                MemorySafetyProof::ProvedZeroOob
+            );
+            let in_n = f(inplace.as_ptr(), inplace.as_mut_ptr(), inplace.len(), 0);
+            let expected_vec: Vec<i64> = data.iter().copied().filter(|&v| v > 0).collect();
+            assert_eq!(&inplace[..in_n], expected_vec.as_slice());
+        }
     }
 
     #[test]
@@ -1936,5 +2090,386 @@ mod tests {
             );
         }
         println!("  [VULKAN SPIR-V LIVE OK] Verified 65,536 f32 elements on `{}`!", vk.device_name);
+    }
+
+    #[test]
+    fn test_end_to_end_quantized_transformer_cpu_and_gpu() {
+        let rep = run_llm_benchmark(TransformerConfig::tiny_test(), 12).unwrap();
+        assert!(rep.cpu_tok_s > 0.0);
+        assert!(rep.tokens_exact_match, "GPU Transformer token sequence diverged from CPU!");
+        assert!(
+            rep.max_logit_diff < 5e-3,
+            "GPU Transformer logit diff too high: {}",
+            rep.max_logit_diff
+        );
+    }
+
+    #[test]
+    fn test_live_tc_v2_cp_async_and_w4a8_if_available() {
+        use noema::gpu_ptx::pack_w4_interleaved;
+
+        let ptx_v2 = compile_gemm_i8_tc_v2_ptx("sm_89");
+        assert!(ptx_v2.contains("cp.async.cg.shared.global"));
+        assert!(ptx_v2.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
+
+        let ptx_w4 = compile_gemm_w4a8_tensorcore_ptx("sm_89");
+        assert!(ptx_w4.contains("0x08080808"));
+        assert!(ptx_w4.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
+
+        let Ok(rt) = CudaRuntime::try_init() else {
+            return;
+        };
+        if rt.info.sm_major < 8 {
+            return;
+        }
+        let sm = rt.info.sm_target();
+
+        // 1. Verify TC-V2 (cp.async double-buffered 128x64x64) with BOTH exact & fused-ReLU on edge dims M=137, N=77, K=192!
+        let (m, n, k) = (137usize, 77usize, 192usize);
+        let w: Vec<i8> = (0..m * k).map(|i| ((i * 7 + 3) % 15) as i8 - 7).collect();
+        let x: Vec<i8> = (0..n * k).map(|i| ((i * 11 + 5) % 15) as i8 - 7).collect();
+        let mut exp_raw = vec![0i64; m * n];
+        let mut exp_relu = vec![0i64; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut s = 0i64;
+                for j in 0..k {
+                    s += (w[r * k + j] as i64) * (x[c * k + j] as i64);
+                }
+                exp_raw[r * n + c] = s;
+                exp_relu[r * n + c] = s.max(0);
+            }
+        }
+        let k_v2 = rt.load_ptx(&compile_gemm_i8_tc_v2_ptx(&sm), "noema_gpu_gemm_i8_tc_v2").unwrap();
+        let d_w = rt.alloc_bytes(w.len()).unwrap();
+        let d_x = rt.alloc_bytes(x.len()).unwrap();
+        let d_c = rt.alloc_bytes(m * n * 8).unwrap();
+        rt.copy_htod(&d_w, &w).unwrap();
+        rt.copy_htod(&d_x, &x).unwrap();
+        let grid2 = (((m + 127) / 128) * ((n + 63) / 64)) as u32;
+        for (fuse_relu, exp) in [(0u32, &exp_raw), (1u32, &exp_relu)] {
+            let (mut pw, mut px, mut pc, mut pm, mut pn, mut pk4, mut pfr) =
+                (d_w.ptr, d_x.ptr, d_c.ptr, m as u32, n as u32, (k / 4) as u32, fuse_relu);
+            let mut args: [*mut std::ffi::c_void; 7] = [
+                &mut pw as *mut _ as *mut _,
+                &mut px as *mut _ as *mut _,
+                &mut pc as *mut _ as *mut _,
+                &mut pm as *mut _ as *mut _,
+                &mut pn as *mut _ as *mut _,
+                &mut pk4 as *mut _ as *mut _,
+                &mut pfr as *mut _ as *mut _,
+            ];
+            k_v2.launch(grid2, 256, std::ptr::null_mut(), &mut args).unwrap();
+            rt.sync().unwrap();
+            let mut got = vec![0i64; m * n];
+            rt.copy_dtoh(&mut got, &d_c).unwrap();
+            assert_eq!(&got, exp, "TC-V2 cp.async mismatch (fuse_relu={fuse_relu})!");
+        }
+
+        // 2. Verify W4A8 (packed 4-bit weights -8..+7 -> Tensor Core mma.sync) BIT-EXACT on edge dims M=77, N=45, K=128!
+        let (wm, wn, wk) = (77usize, 45usize, 128usize);
+        let w4_unpacked: Vec<i8> = (0..wm * wk).map(|i| ((i * 5 + 1) % 16) as i8 - 8).collect(); // FULL signed int4 range [-8..+7]!
+        let x8: Vec<i8> = (0..wn * wk).map(|i| ((i * 13 + 2) % 31) as i8 - 15).collect();
+        let mut exp_w4 = vec![0i64; wm * wn];
+        for r in 0..wm {
+            for c in 0..wn {
+                let mut s = 0i64;
+                for j in 0..wk {
+                    s += (w4_unpacked[r * wk + j] as i64) * (x8[c * wk + j] as i64);
+                }
+                exp_w4[r * wn + c] = s;
+            }
+        }
+        let w4_packed = pack_w4_interleaved(&w4_unpacked);
+        assert_eq!(w4_packed.len(), (wm * wk) / 2);
+        let k_w4 = rt.load_ptx(&compile_gemm_w4a8_tensorcore_ptx(&sm), "noema_gpu_gemm_w4a8_tc").unwrap();
+        let d_w4 = rt.alloc_bytes(w4_packed.len()).unwrap();
+        let d_x8 = rt.alloc_bytes(x8.len()).unwrap();
+        let d_c4 = rt.alloc_bytes(wm * wn * 8).unwrap();
+        rt.copy_htod(&d_w4, &w4_packed).unwrap();
+        rt.copy_htod(&d_x8, &x8).unwrap();
+        let (mut pw, mut px, mut pc, mut pm, mut pn, mut pk8) =
+            (d_w4.ptr, d_x8.ptr, d_c4.ptr, wm as u32, wn as u32, (wk / 8) as u32);
+        let grid4 = (((wm + 63) / 64) * ((wn + 31) / 32)) as u32;
+        let mut w4_args: [*mut std::ffi::c_void; 6] = [
+            &mut pw as *mut _ as *mut _,
+            &mut px as *mut _ as *mut _,
+            &mut pc as *mut _ as *mut _,
+            &mut pm as *mut _ as *mut _,
+            &mut pn as *mut _ as *mut _,
+            &mut pk8 as *mut _ as *mut _,
+        ];
+        k_w4.launch(grid4, 128, std::ptr::null_mut(), &mut w4_args).unwrap();
+        rt.sync().unwrap();
+        let mut got_w4 = vec![0i64; wm * wn];
+        rt.copy_dtoh(&mut got_w4, &d_c4).unwrap();
+        assert_eq!(got_w4, exp_w4, "W4A8 packed 4-bit Tensor Core mismatch!");
+    }
+
+    #[test]
+    fn test_gpu_parallel_nma_synthesis_if_available() {
+        use noema::gpu_synth::{
+            BASE_SLOTS, BytecodeCandidate, GPU_VM_OP_COUNT, MAX_SYNTH_STEPS, compile_gpu_synth_ptx,
+            eval_bytecode_cpu, gpu_eval_population, gpu_synthesize_contract,
+        };
+
+        // 1. Always verify PTX generation & CPU bytecode VM parity with eval_scalar!
+        let ptx = compile_gpu_synth_ptx("sm_89");
+        assert!(ptx.contains(".visible .entry noema_gpu_eval_batch"));
+        assert!(ptx.contains(".visible .entry noema_gpu_synth_search"));
+
+        let mut rng = Rng64(0x5A17_2026_0500_1111);
+        let mut tests = Vec::new();
+        for _ in 0..32 {
+            let a = rng.next_i64();
+            let b = rng.next_i64();
+            let m = rng.next_i64();
+            let y = (a & !m) | (b & m);
+            tests.push([a, b, m, y]);
+        }
+
+        let mut cands = Vec::with_capacity(2048);
+        // Include an exact known masked_blend candidate at index 0: (a ^ b) & m ^ a
+        cands.push(BytecodeCandidate {
+            insns: [
+                BytecodeCandidate::pack_insn(6, 0, 1, 0), // w0 = a ^ b
+                BytecodeCandidate::pack_insn(4, 7, 2, 0), // w1 = w0 & m
+                BytecodeCandidate::pack_insn(6, 8, 0, 0), // w2 = w1 ^ a
+                BytecodeCandidate::pack_insn(0, 9, 0, 0),
+                BytecodeCandidate::pack_insn(0, 9, 0, 0),
+                BytecodeCandidate::pack_insn(0, 9, 0, 0),
+            ],
+            out_step: 2,
+        });
+        for _ in 1..2048 {
+            let mut insns = [0u32; MAX_SYNTH_STEPS];
+            for s in 0..MAX_SYNTH_STEPS {
+                let lim = BASE_SLOTS + s;
+                insns[s] = BytecodeCandidate::pack_insn(
+                    rng.gen_range(GPU_VM_OP_COUNT) as u8,
+                    rng.gen_range(lim) as u8,
+                    rng.gen_range(lim) as u8,
+                    rng.gen_range(lim) as u8,
+                );
+            }
+            cands.push(BytecodeCandidate { insns, out_step: 5 });
+        }
+
+        let cpu_res: Vec<(u32, u32)> = cands
+            .iter()
+            .map(|c| eval_bytecode_cpu(&c.insns, &tests))
+            .collect();
+        assert_eq!(cpu_res[0], (32 * 64, 2));
+        // Verify to_graph() bit-exactness with eval_scalar on candidate 0!
+        let g0 = cands[0].to_graph(3);
+        for t in &tests {
+            assert_eq!(eval_scalar(&g0, &t[..3]), t[3]);
+        }
+
+        // 2. If NVIDIA CUDA GPU is present, verify BIT-EXACT GPU evaluator parity across all 2048
+        //    random 6-step programs AND run live autonomous GPU synthesis + 64-bit SAT proof!
+        let Ok(rt) = CudaRuntime::try_init() else {
+            return;
+        };
+        let gpu_res = gpu_eval_population(&rt, &cands, &tests).unwrap();
+        assert_eq!(gpu_res, cpu_res, "GPU .nma bytecode VM must match CPU bit-exact!");
+
+        let c_blend = Contract::Scalar {
+            name: "masked_blend".into(),
+            arity: 3,
+            oracle: Box::new(|a| (a[0] & !a[2]) | (a[1] & a[2])),
+            ref_graph: Some(build_ref_masked_blend()),
+        };
+        let rep = gpu_synthesize_contract(&rt, &c_blend, None, 262_144, 64).unwrap();
+        assert!(rep.found, "RTX GPU must synthesize masked_blend autonomously!");
+        assert_eq!(rep.proof, Some(ProofStatus::SatProvedAllInputs));
+    }
+
+    #[test]
+    fn test_mcp_jsonrpc_server_protocol() {
+        use noema::mcp::{handle_jsonrpc_line, parse_json};
+
+        // 1. Initialize handshake
+        let r_init = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}"#,
+        )
+        .unwrap();
+        let v_init = parse_json(&r_init).unwrap();
+        assert_eq!(v_init.get("id").and_then(|v| v.as_i64()), Some(1));
+        assert_eq!(
+            v_init.get("result").and_then(|r| r.get("serverInfo")).and_then(|s| s.get("name")).and_then(|n| n.as_str()),
+            Some("noema")
+        );
+
+        // 2. Notification must produce NO response
+        assert!(handle_jsonrpc_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+
+        // 3. tools/list must advertise all 5 NOEMA tools
+        let r_list = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let v_list = parse_json(&r_list).unwrap();
+        let tools = match v_list.get("result").and_then(|r| r.get("tools")) {
+            Some(noema::mcp::JsonValue::Array(arr)) => arr,
+            other => panic!("expected tools array, got {other:?}"),
+        };
+        assert_eq!(tools.len(), 5);
+
+        // 4. Call noema_hw_info
+        let r_hw = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"noema_hw_info","arguments":{}}}"#,
+        )
+        .unwrap();
+        assert!(r_hw.contains("Hardware Capabilities"));
+        assert!(r_hw.contains(r#""isError":false"#));
+
+        // 5. Call noema_synth (autonomous synthesis + 64-bit CDCL SAT proof!)
+        let r_syn = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"noema_synth","arguments":{"preset":"clear_lsb"}}}"#,
+        )
+        .unwrap();
+        assert!(r_syn.contains("NOEMA Synthesis Succeeded"));
+        assert!(r_syn.contains("SAT PROVED"));
+        assert!(r_syn.contains(r#""isError":false"#));
+
+        // 6. Call noema_inspect & noema_verify & noema_compile_target
+        let r_ins = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"noema_inspect","arguments":{"preset":"masked_blend"}}}"#,
+        )
+        .unwrap();
+        assert!(r_ins.contains("NOEMA Binary Graph Inspection"));
+
+        let r_ver = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"noema_verify","arguments":{"preset":"avg_u64"}}}"#,
+        )
+        .unwrap();
+        assert!(r_ver.contains("SAT PROVED"));
+
+        let r_arm = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"noema_compile_target","arguments":{"target":"arm64","preset":"masked_blend"}}}"#,
+        )
+        .unwrap();
+        assert!(r_arm.contains("AArch64/ARM64 machine code"));
+
+        let r_tc = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"noema_compile_target","arguments":{"target":"ptx-tc-v2"}}}"#,
+        )
+        .unwrap();
+        assert!(r_tc.contains("Tensor Core V2"));
+
+        // 7. Unknown method returns JSON-RPC -32601 error
+        let r_err = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":9,"method":"nonexistent/method"}"#).unwrap();
+        assert!(r_err.contains("-32601"));
+    }
+
+    #[test]
+    fn test_arm64_neon_f32_dot_i8_fold_and_macho_obj() {
+        use noema::arm64::{emulate_arm64, emulate_arm64_dot_i8, emulate_arm64_neon_f32};
+
+        // 1. ARM64 128-bit NEON SIMD ArrayMapF32 (FMLA + FSQRT + FDIV + FABS + FMAX!)
+        let mut g = Graph::new(2);
+        let x = g.arg(0);
+        let p0 = g.arg(1);
+        let c05 = g.fc(0.5);
+        let ceps = g.fc(1e-4);
+        let cz = g.fc(0.0);
+        let xp = g.add(Op::FMul(x, p0));
+        let num = g.add(Op::FAdd(xp, c05));
+        let xx = g.add(Op::FMul(x, x));
+        let xxe = g.add(Op::FAdd(xx, ceps));
+        let den = g.add(Op::FSqrt(xxe));
+        let q = g.add(Op::FDiv(num, den));
+        let aq = g.add(Op::FAbs(q));
+        let out = g.add(Op::FMax(aq, cz));
+        g.set_output(out);
+        let f32_prog = Program::array_map_f32(LoopSchedule::default(), g.fuse_f32_fma());
+        let asm_f32 = compile_program_arm64(&f32_prog, true).unwrap();
+        assert!(asm_f32.notes.iter().any(|n| n.contains("fmla")));
+        assert!(asm_f32.notes.iter().any(|n| n.contains("fsqrt")));
+
+        let inp: Vec<f32> = (0..67).map(|i| (i as f32 - 33.0) * 0.21).collect();
+        for &len in &[0usize, 1, 3, 4, 5, 17, 67] {
+            let got = emulate_arm64_neon_f32(&asm_f32.words, &inp[..len], 1.75).unwrap();
+            let mut exp = vec![0.0f32; len];
+            eval_map_f32(&f32_prog, &inp[..len], &mut exp, 1.75);
+            for i in 0..len {
+                assert!((got[i] - exp[i]).abs() <= 1e-5, "ARM64 NEON mismatch len={len} i={i}");
+            }
+        }
+
+        // 2. ARM64 DotI8 (LDRSB + MADD loop)
+        let dot_prog = Program::dot_i8(LoopSchedule::default());
+        let asm_dot = compile_program_arm64(&dot_prog, false).unwrap();
+        let a: Vec<i8> = (0..137).map(|i| ((i * 7 + 3) % 251) as i8 - 125).collect();
+        let b: Vec<i8> = (0..137).map(|i| ((i * 11 + 5) % 251) as i8 - 125).collect();
+        let exp_dot: i64 = a.iter().zip(b.iter()).map(|(&x, &y)| (x as i64) * (y as i64)).sum();
+        assert_eq!(emulate_arm64_dot_i8(&asm_dot.words, &a, &b).unwrap(), exp_dot);
+
+        // 3. ARM64 ArrayFold (clamp_affine!)
+        let fold_prog = Program::array_fold(
+            0,
+            CombineOp::Add,
+            LoopSchedule::default(),
+            superoptimize(&build_naive_clamp_affine().graph, CostModel::default()).0,
+        );
+        let asm_fold = compile_program_arm64(&fold_prog, false).unwrap();
+        let mut mem: Vec<u64> = (0..64i64).map(|i| (i * 13 - 400) as u64).collect();
+        let data_i64: Vec<i64> = mem.iter().map(|&v| v as i64).collect();
+        let got_fold = emulate_arm64(&asm_fold.words, &[0, mem.len() as u64, (-50i64) as u64, 50], &mut mem).unwrap() as i64;
+        assert_eq!(got_fold, eval::eval_array_program(&fold_prog, &data_i64, -50, 50));
+
+        // 4. Apple Silicon Mach-O 64-bit relocatable object validation!
+        let macho = emit_arm64_macho_obj("noema_neon_map", &f32_prog).unwrap();
+        assert_eq!(&macho[0..4], &0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
+        assert_eq!(&macho[4..8], &0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+        assert!(macho.windows(15).any(|w| w == b"_noema_neon_map"));
+    }
+
+    #[test]
+    fn test_vulkan_spirv_array_fold_and_gemm_if_available() {
+        // 1. Always verify SPIR-V 1.0 binary codegen for ArrayFold (64-bit workgroup reduction) & GemmI8!
+        let clamp_prog = Program::array_fold(
+            0,
+            CombineOp::Add,
+            LoopSchedule::default(),
+            superoptimize(&build_naive_clamp_affine().graph, CostModel::default()).0,
+        );
+        let spv_fold = compile_array_fold_spirv(&clamp_prog).unwrap();
+        assert_eq!(spv_fold[0], noema::spirv::SPIRV_MAGIC);
+        assert_eq!(spv_fold[1], noema::spirv::SPIRV_VERSION_1_0);
+
+        let spv_gemm = compile_gemm_i8_spirv();
+        assert_eq!(spv_gemm[0], noema::spirv::SPIRV_MAGIC);
+        assert_eq!(spv_gemm[1], noema::spirv::SPIRV_VERSION_1_0);
+
+        // 2. If Vulkan GPU is present, execute BOTH shaders LIVE via vulkan-1.dll / libvulkan.so.1!
+        let Ok(vk) = VulkanComputeRuntime::try_init() else {
+            return;
+        };
+
+        // Live Vulkan SPIR-V 1.0 GemmI8 on non-aligned M=53, N=41, K=64!
+        let (m, n, k) = (53usize, 41usize, 64usize);
+        let w: Vec<i8> = (0..m * k).map(|i| ((i * 7 + 3) % 29) as i8 - 14).collect();
+        let x: Vec<i8> = (0..n * k).map(|i| ((i * 11 + 5) % 29) as i8 - 14).collect();
+        let mut exp_c = vec![0i32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut s = 0i32;
+                for j in 0..k {
+                    s += (w[r * k + j] as i32) * (x[c * k + j] as i32);
+                }
+                exp_c[r * n + c] = s;
+            }
+        }
+        let got_c = vk.run_spirv_gemm_i8(&spv_gemm, &w, &x, m, n, k).unwrap();
+        assert_eq!(got_c, exp_c, "Vulkan SPIR-V GemmI8 mismatch on {}!", vk.device_name);
+
+        // Live Vulkan SPIR-V 1.0 64-bit Workgroup-Reduction ArrayFold on 7,777 elements!
+        if vk.supports_int64 {
+            let data: Vec<i64> = (0..7_777i64).map(|i| (i * 19 - 35_000) % 900).collect();
+            let got_fold = vk
+                .run_spirv_array_fold(&spv_fold, &data, 0, CombineOp::Add, -120, 120)
+                .unwrap();
+            let exp_fold = eval::eval_array_program(&clamp_prog, &data, -120, 120);
+            assert_eq!(got_fold, exp_fold, "Vulkan SPIR-V ArrayFold mismatch on {}!", vk.device_name);
+        }
     }
 }

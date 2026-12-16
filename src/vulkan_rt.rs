@@ -1,3 +1,4 @@
+use crate::ir::CombineOp;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 
@@ -378,6 +379,7 @@ type FnCreateInstance = unsafe extern "system" fn(*const VkInstanceCreateInfo, *
 type FnDestroyInstance = unsafe extern "system" fn(VkInstance, *const c_void);
 type FnEnumPhysDevs = unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> VkResult;
 type FnGetPhysProps = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
+type FnGetPhysFeatures = unsafe extern "system" fn(VkPhysicalDevice, *mut [VkBool32; 55]);
 type FnGetPhysQueueProps = unsafe extern "system" fn(VkPhysicalDevice, *mut u32, *mut VkQueueFamilyProperties);
 type FnGetPhysMemProps = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceMemoryProperties);
 type FnCreateDevice = unsafe extern "system" fn(VkPhysicalDevice, *const VkDeviceCreateInfo, *const c_void, *mut VkDevice) -> VkResult;
@@ -427,6 +429,7 @@ pub struct VulkanComputeRuntime {
     queue_family: u32,
     mem_props: VkPhysicalDeviceMemoryProperties,
     pub device_name: String,
+    pub supports_int64: bool,
     vk_destroy_instance: FnDestroyInstance,
     vk_destroy_device: FnDestroyDevice,
     vk_create_buffer: FnCreateBuffer,
@@ -512,6 +515,7 @@ impl VulkanComputeRuntime {
         let vk_destroy_instance = load_vk!(get_proc, instance, "vkDestroyInstance", FnDestroyInstance);
         let vk_enum_phys = load_vk!(get_proc, instance, "vkEnumeratePhysicalDevices", FnEnumPhysDevs);
         let vk_get_props = load_vk!(get_proc, instance, "vkGetPhysicalDeviceProperties", FnGetPhysProps);
+        let vk_get_feats = load_vk!(get_proc, instance, "vkGetPhysicalDeviceFeatures", FnGetPhysFeatures);
         let vk_get_qprops = load_vk!(get_proc, instance, "vkGetPhysicalDeviceQueueFamilyProperties", FnGetPhysQueueProps);
         let vk_get_mprops = load_vk!(get_proc, instance, "vkGetPhysicalDeviceMemoryProperties", FnGetPhysMemProps);
         let vk_create_device = load_vk!(get_proc, instance, "vkCreateDevice", FnCreateDevice);
@@ -555,6 +559,14 @@ impl VulkanComputeRuntime {
         let mut mem_props: VkPhysicalDeviceMemoryProperties = unsafe { std::mem::zeroed() };
         unsafe { vk_get_mprops(phys, &mut mem_props) };
 
+        let mut supported_feats = [0u32; 55];
+        unsafe { vk_get_feats(phys, &mut supported_feats) };
+        let supports_int64 = supported_feats[40] != 0; // VkPhysicalDeviceFeatures::shaderInt64
+        let mut enabled_feats = [0u32; 55];
+        if supports_int64 {
+            enabled_feats[40] = 1;
+        }
+
         let prio = 1.0f32;
         let qci = VkDeviceQueueCreateInfo {
             s_type: 2,
@@ -574,7 +586,11 @@ impl VulkanComputeRuntime {
             pp_enabled_layer_names: ptr::null(),
             enabled_extension_count: 0,
             pp_enabled_extension_names: ptr::null(),
-            p_enabled_features: ptr::null(),
+            p_enabled_features: if supports_int64 {
+                enabled_feats.as_ptr() as *const c_void
+            } else {
+                ptr::null()
+            },
         };
         let mut device: VkDevice = ptr::null_mut();
         let rd = unsafe { vk_create_device(phys, &dci, ptr::null(), &mut device) };
@@ -596,6 +612,7 @@ impl VulkanComputeRuntime {
             queue_family,
             mem_props,
             device_name,
+            supports_int64,
             vk_destroy_instance,
             vk_destroy_device,
             vk_create_buffer: load_vk!(get_proc, instance, "vkCreateBuffer", FnCreateBuffer),
@@ -852,6 +869,322 @@ impl VulkanComputeRuntime {
             (self.vk_free_mem)(self.device, mem_in, ptr::null());
             (self.vk_destroy_buffer)(self.device, buf_out, ptr::null());
             (self.vk_free_mem)(self.device, mem_out, ptr::null());
+        }
+        Ok(out)
+    }
+
+    /// Execute a NOEMA SPIR-V 1.0 64-bit (`OpCapability Int64`) workgroup-parallel `ArrayFold`
+    /// compute shader LIVE on the Vulkan GPU and combine per-workgroup partial reductions!
+    pub fn run_spirv_array_fold(
+        &self,
+        spv_words: &[u32],
+        input: &[i64],
+        init: i64,
+        combine: CombineOp,
+        p0: i64,
+        p1: i64,
+    ) -> Result<i64, String> {
+        if !self.supports_int64 {
+            return Err("Vulkan physical device does not expose shaderInt64".into());
+        }
+        let n = input.len();
+        if n == 0 {
+            return Ok(init);
+        }
+        let groups_x = ((n + 255) / 256) as u32;
+        let in_bytes = n * 8;
+        let out_bytes = (groups_x as usize) * 8;
+        let (buf_in, mem_in) = self.create_host_ssbo(in_bytes)?;
+        let (buf_out, mem_out) = self.create_host_ssbo(out_bytes)?;
+
+        unsafe {
+            let mut mapped: *mut c_void = ptr::null_mut();
+            (self.vk_map_mem)(self.device, mem_in, 0, in_bytes as u64, 0, &mut mapped);
+            ptr::copy_nonoverlapping(input.as_ptr() as *const u8, mapped as *mut u8, in_bytes);
+            (self.vk_unmap_mem)(self.device, mem_in);
+        }
+
+        let smci = VkShaderModuleCreateInfo {
+            s_type: 16,
+            p_next: ptr::null(),
+            flags: 0,
+            code_size: spv_words.len() * 4,
+            p_code: spv_words.as_ptr(),
+        };
+        let mut shader: VkShaderModule = 0;
+        let rsm = unsafe { (self.vk_create_shader)(self.device, &smci, ptr::null(), &mut shader) };
+        if rsm != VK_SUCCESS {
+            return Err(format!("vkCreateShaderModule(ArrayFold) failed: {rsm}"));
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20, p_immutable_samplers: ptr::null() },
+            VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20, p_immutable_samplers: ptr::null() },
+        ];
+        let dslci = VkDescriptorSetLayoutCreateInfo { s_type: 32, p_next: ptr::null(), flags: 0, binding_count: 2, p_bindings: bindings.as_ptr() };
+        let mut dsl: VkDescriptorSetLayout = 0;
+        unsafe { (self.vk_create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
+
+        let pcr = VkPushConstantRange { stage_flags: 0x20, offset: 0, size: 24 };
+        let plci = VkPipelineLayoutCreateInfo { s_type: 30, p_next: ptr::null(), flags: 0, set_layout_count: 1, p_set_layouts: &dsl, push_constant_range_count: 1, p_push_constant_ranges: &pcr };
+        let mut pipe_layout: VkPipelineLayout = 0;
+        unsafe { (self.vk_create_pl)(self.device, &plci, ptr::null(), &mut pipe_layout) };
+
+        let entry = CString::new("main").unwrap();
+        let cpci = VkComputePipelineCreateInfo {
+            s_type: 29,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: 0x20,
+                module: shader,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        let rcp = unsafe { (self.vk_create_pipe)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
+        if rcp != VK_SUCCESS {
+            return Err(format!("vkCreateComputePipelines(ArrayFold) failed: {rcp}"));
+        }
+
+        let ps = VkDescriptorPoolSize { ty: 7, descriptor_count: 2 };
+        let dpci = VkDescriptorPoolCreateInfo { s_type: 33, p_next: ptr::null(), flags: 0, max_sets: 1, pool_size_count: 1, p_pool_sizes: &ps };
+        let mut dpool: VkDescriptorPool = 0;
+        unsafe { (self.vk_create_dpool)(self.device, &dpci, ptr::null(), &mut dpool) };
+
+        let dsai = VkDescriptorSetAllocateInfo { s_type: 34, p_next: ptr::null(), descriptor_pool: dpool, descriptor_set_count: 1, p_set_layouts: &dsl };
+        let mut dset: VkDescriptorSet = 0;
+        unsafe { (self.vk_alloc_dsets)(self.device, &dsai, &mut dset) };
+
+        let bi_in = VkDescriptorBufferInfo { buffer: buf_in, offset: 0, range: in_bytes as u64 };
+        let bi_out = VkDescriptorBufferInfo { buffer: buf_out, offset: 0, range: out_bytes as u64 };
+        let writes = [
+            VkWriteDescriptorSet { s_type: 35, p_next: ptr::null(), dst_set: dset, dst_binding: 0, dst_array_element: 0, descriptor_count: 1, descriptor_type: 7, p_image_info: ptr::null(), p_buffer_info: &bi_in, p_texel_buffer_view: ptr::null() },
+            VkWriteDescriptorSet { s_type: 35, p_next: ptr::null(), dst_set: dset, dst_binding: 1, dst_array_element: 0, descriptor_count: 1, descriptor_type: 7, p_image_info: ptr::null(), p_buffer_info: &bi_out, p_texel_buffer_view: ptr::null() },
+        ];
+        unsafe { (self.vk_update_dsets)(self.device, 2, writes.as_ptr(), 0, ptr::null()) };
+
+        let cp_ci = VkCommandPoolCreateInfo { s_type: 39, p_next: ptr::null(), flags: 0, queue_family_index: self.queue_family };
+        let mut cpool: VkCommandPool = 0;
+        unsafe { (self.vk_create_cpool)(self.device, &cp_ci, ptr::null(), &mut cpool) };
+
+        let cb_ai = VkCommandBufferAllocateInfo { s_type: 40, p_next: ptr::null(), command_pool: cpool, level: 0, command_buffer_count: 1 };
+        let mut cbuf: VkCommandBuffer = ptr::null_mut();
+        unsafe { (self.vk_alloc_cbufs)(self.device, &cb_ai, &mut cbuf) };
+
+        #[repr(C)]
+        struct FoldPush { len: u32, pad: u32, p0: i64, p1: i64 }
+        let push = FoldPush { len: n as u32, pad: 0, p0, p1 };
+        let cbi = VkCommandBufferBeginInfo { s_type: 42, p_next: ptr::null(), flags: 1, p_inheritance_info: ptr::null() };
+        unsafe {
+            (self.vk_begin_cbuf)(cbuf, &cbi);
+            (self.vk_cmd_bind_pipe)(cbuf, 1, pipeline);
+            (self.vk_cmd_bind_dsets)(cbuf, 1, pipe_layout, 0, 1, &dset, 0, ptr::null());
+            (self.vk_cmd_push)(cbuf, pipe_layout, 0x20, 0, 24, &push as *const _ as *const c_void);
+            (self.vk_cmd_dispatch)(cbuf, groups_x, 1, 1);
+            (self.vk_end_cbuf)(cbuf);
+        }
+
+        let fci = VkFenceCreateInfo { s_type: 8, p_next: ptr::null(), flags: 0 };
+        let mut fence: VkFence = 0;
+        unsafe { (self.vk_create_fence)(self.device, &fci, ptr::null(), &mut fence) };
+        let si = VkSubmitInfo { s_type: 4, p_next: ptr::null(), wait_semaphore_count: 0, p_wait_semaphores: ptr::null(), p_wait_dst_stage_mask: ptr::null(), command_buffer_count: 1, p_command_buffers: &cbuf, signal_semaphore_count: 0, p_signal_semaphores: ptr::null() };
+        let rsub = unsafe { (self.vk_queue_submit)(self.queue, 1, &si, fence) };
+        if rsub != VK_SUCCESS {
+            return Err(format!("vkQueueSubmit(ArrayFold) failed: {rsub}"));
+        }
+        unsafe { (self.vk_wait_fences)(self.device, 1, &fence, 1, u64::MAX) };
+
+        let mut partials = vec![0i64; groups_x as usize];
+        unsafe {
+            let mut mptr: *mut c_void = ptr::null_mut();
+            (self.vk_map_mem)(self.device, mem_out, 0, out_bytes as u64, 0, &mut mptr);
+            ptr::copy_nonoverlapping(mptr as *const u8, partials.as_mut_ptr() as *mut u8, out_bytes);
+            (self.vk_unmap_mem)(self.device, mem_out);
+
+            (self.vk_destroy_fence)(self.device, fence, ptr::null());
+            (self.vk_destroy_cpool)(self.device, cpool, ptr::null());
+            (self.vk_destroy_dpool)(self.device, dpool, ptr::null());
+            (self.vk_destroy_pipe)(self.device, pipeline, ptr::null());
+            (self.vk_destroy_pl)(self.device, pipe_layout, ptr::null());
+            (self.vk_destroy_dsl)(self.device, dsl, ptr::null());
+            (self.vk_destroy_shader)(self.device, shader, ptr::null());
+            (self.vk_destroy_buffer)(self.device, buf_in, ptr::null());
+            (self.vk_free_mem)(self.device, mem_in, ptr::null());
+            (self.vk_destroy_buffer)(self.device, buf_out, ptr::null());
+            (self.vk_free_mem)(self.device, mem_out, ptr::null());
+        }
+
+        let mut acc = init;
+        for v in partials {
+            acc = match combine {
+                CombineOp::Add => acc.wrapping_add(v),
+                CombineOp::Xor => acc ^ v,
+                CombineOp::BitOr => acc | v,
+                CombineOp::BitAnd => acc & v,
+                CombineOp::MinS => acc.min(v),
+                CombineOp::MaxS => acc.max(v),
+            };
+        }
+        Ok(acc)
+    }
+
+    /// Execute NOEMA's universal SPIR-V 1.0 packed INT8 `GemmI8` compute shader (`C[M,N] = W[M,K] * X[N,K]^T`)
+    /// LIVE on any Vulkan 1.0+ GPU (AMD, Intel, Apple MoltenVK, or NVIDIA)!
+    pub fn run_spirv_gemm_i8(
+        &self,
+        spv_words: &[u32],
+        w: &[i8],
+        x: &[i8],
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<Vec<i32>, String> {
+        if k % 4 != 0 || w.len() != m * k || x.len() != n * k {
+            return Err("run_spirv_gemm_i8 requires K % 4 == 0 and matching W[M,K], X[N,K]".into());
+        }
+        let w_bytes = w.len();
+        let x_bytes = x.len();
+        let c_bytes = m * n * 4;
+        let (buf_w, mem_w) = self.create_host_ssbo(w_bytes)?;
+        let (buf_x, mem_x) = self.create_host_ssbo(x_bytes)?;
+        let (buf_c, mem_c) = self.create_host_ssbo(c_bytes)?;
+
+        unsafe {
+            let mut mp: *mut c_void = ptr::null_mut();
+            (self.vk_map_mem)(self.device, mem_w, 0, w_bytes as u64, 0, &mut mp);
+            ptr::copy_nonoverlapping(w.as_ptr() as *const u8, mp as *mut u8, w_bytes);
+            (self.vk_unmap_mem)(self.device, mem_w);
+
+            (self.vk_map_mem)(self.device, mem_x, 0, x_bytes as u64, 0, &mut mp);
+            ptr::copy_nonoverlapping(x.as_ptr() as *const u8, mp as *mut u8, x_bytes);
+            (self.vk_unmap_mem)(self.device, mem_x);
+        }
+
+        let smci = VkShaderModuleCreateInfo { s_type: 16, p_next: ptr::null(), flags: 0, code_size: spv_words.len() * 4, p_code: spv_words.as_ptr() };
+        let mut shader: VkShaderModule = 0;
+        let rsm = unsafe { (self.vk_create_shader)(self.device, &smci, ptr::null(), &mut shader) };
+        if rsm != VK_SUCCESS {
+            return Err(format!("vkCreateShaderModule(GemmI8) failed: {rsm}"));
+        }
+
+        let bindings = [
+            VkDescriptorSetLayoutBinding { binding: 0, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20, p_immutable_samplers: ptr::null() },
+            VkDescriptorSetLayoutBinding { binding: 1, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20, p_immutable_samplers: ptr::null() },
+            VkDescriptorSetLayoutBinding { binding: 2, descriptor_type: 7, descriptor_count: 1, stage_flags: 0x20, p_immutable_samplers: ptr::null() },
+        ];
+        let dslci = VkDescriptorSetLayoutCreateInfo { s_type: 32, p_next: ptr::null(), flags: 0, binding_count: 3, p_bindings: bindings.as_ptr() };
+        let mut dsl: VkDescriptorSetLayout = 0;
+        unsafe { (self.vk_create_dsl)(self.device, &dslci, ptr::null(), &mut dsl) };
+
+        let pcr = VkPushConstantRange { stage_flags: 0x20, offset: 0, size: 12 };
+        let plci = VkPipelineLayoutCreateInfo { s_type: 30, p_next: ptr::null(), flags: 0, set_layout_count: 1, p_set_layouts: &dsl, push_constant_range_count: 1, p_push_constant_ranges: &pcr };
+        let mut pipe_layout: VkPipelineLayout = 0;
+        unsafe { (self.vk_create_pl)(self.device, &plci, ptr::null(), &mut pipe_layout) };
+
+        let entry = CString::new("main").unwrap();
+        let cpci = VkComputePipelineCreateInfo {
+            s_type: 29,
+            p_next: ptr::null(),
+            flags: 0,
+            stage: VkPipelineShaderStageCreateInfo {
+                s_type: 18,
+                p_next: ptr::null(),
+                flags: 0,
+                stage: 0x20,
+                module: shader,
+                p_name: entry.as_ptr(),
+                p_specialization_info: ptr::null(),
+            },
+            layout: pipe_layout,
+            base_pipeline_handle: 0,
+            base_pipeline_index: -1,
+        };
+        let mut pipeline: VkPipeline = 0;
+        let rcp = unsafe { (self.vk_create_pipe)(self.device, 0, 1, &cpci, ptr::null(), &mut pipeline) };
+        if rcp != VK_SUCCESS {
+            return Err(format!("vkCreateComputePipelines(GemmI8) failed: {rcp}"));
+        }
+
+        let ps = VkDescriptorPoolSize { ty: 7, descriptor_count: 3 };
+        let dpci = VkDescriptorPoolCreateInfo { s_type: 33, p_next: ptr::null(), flags: 0, max_sets: 1, pool_size_count: 1, p_pool_sizes: &ps };
+        let mut dpool: VkDescriptorPool = 0;
+        unsafe { (self.vk_create_dpool)(self.device, &dpci, ptr::null(), &mut dpool) };
+
+        let dsai = VkDescriptorSetAllocateInfo { s_type: 34, p_next: ptr::null(), descriptor_pool: dpool, descriptor_set_count: 1, p_set_layouts: &dsl };
+        let mut dset: VkDescriptorSet = 0;
+        unsafe { (self.vk_alloc_dsets)(self.device, &dsai, &mut dset) };
+
+        let bi_w = VkDescriptorBufferInfo { buffer: buf_w, offset: 0, range: w_bytes as u64 };
+        let bi_x = VkDescriptorBufferInfo { buffer: buf_x, offset: 0, range: x_bytes as u64 };
+        let bi_c = VkDescriptorBufferInfo { buffer: buf_c, offset: 0, range: c_bytes as u64 };
+        let writes = [
+            VkWriteDescriptorSet { s_type: 35, p_next: ptr::null(), dst_set: dset, dst_binding: 0, dst_array_element: 0, descriptor_count: 1, descriptor_type: 7, p_image_info: ptr::null(), p_buffer_info: &bi_w, p_texel_buffer_view: ptr::null() },
+            VkWriteDescriptorSet { s_type: 35, p_next: ptr::null(), dst_set: dset, dst_binding: 1, dst_array_element: 0, descriptor_count: 1, descriptor_type: 7, p_image_info: ptr::null(), p_buffer_info: &bi_x, p_texel_buffer_view: ptr::null() },
+            VkWriteDescriptorSet { s_type: 35, p_next: ptr::null(), dst_set: dset, dst_binding: 2, dst_array_element: 0, descriptor_count: 1, descriptor_type: 7, p_image_info: ptr::null(), p_buffer_info: &bi_c, p_texel_buffer_view: ptr::null() },
+        ];
+        unsafe { (self.vk_update_dsets)(self.device, 3, writes.as_ptr(), 0, ptr::null()) };
+
+        let cp_ci = VkCommandPoolCreateInfo { s_type: 39, p_next: ptr::null(), flags: 0, queue_family_index: self.queue_family };
+        let mut cpool: VkCommandPool = 0;
+        unsafe { (self.vk_create_cpool)(self.device, &cp_ci, ptr::null(), &mut cpool) };
+
+        let cb_ai = VkCommandBufferAllocateInfo { s_type: 40, p_next: ptr::null(), command_pool: cpool, level: 0, command_buffer_count: 1 };
+        let mut cbuf: VkCommandBuffer = ptr::null_mut();
+        unsafe { (self.vk_alloc_cbufs)(self.device, &cb_ai, &mut cbuf) };
+
+        #[repr(C)]
+        struct GemmPush { m: u32, n: u32, k4: u32 }
+        let push = GemmPush { m: m as u32, n: n as u32, k4: (k / 4) as u32 };
+        let gx = ((n + 15) / 16) as u32;
+        let gy = ((m + 15) / 16) as u32;
+        let cbi = VkCommandBufferBeginInfo { s_type: 42, p_next: ptr::null(), flags: 1, p_inheritance_info: ptr::null() };
+        unsafe {
+            (self.vk_begin_cbuf)(cbuf, &cbi);
+            (self.vk_cmd_bind_pipe)(cbuf, 1, pipeline);
+            (self.vk_cmd_bind_dsets)(cbuf, 1, pipe_layout, 0, 1, &dset, 0, ptr::null());
+            (self.vk_cmd_push)(cbuf, pipe_layout, 0x20, 0, 12, &push as *const _ as *const c_void);
+            (self.vk_cmd_dispatch)(cbuf, gx, gy, 1);
+            (self.vk_end_cbuf)(cbuf);
+        }
+
+        let fci = VkFenceCreateInfo { s_type: 8, p_next: ptr::null(), flags: 0 };
+        let mut fence: VkFence = 0;
+        unsafe { (self.vk_create_fence)(self.device, &fci, ptr::null(), &mut fence) };
+        let si = VkSubmitInfo { s_type: 4, p_next: ptr::null(), wait_semaphore_count: 0, p_wait_semaphores: ptr::null(), p_wait_dst_stage_mask: ptr::null(), command_buffer_count: 1, p_command_buffers: &cbuf, signal_semaphore_count: 0, p_signal_semaphores: ptr::null() };
+        let rsub = unsafe { (self.vk_queue_submit)(self.queue, 1, &si, fence) };
+        if rsub != VK_SUCCESS {
+            return Err(format!("vkQueueSubmit(GemmI8) failed: {rsub}"));
+        }
+        unsafe { (self.vk_wait_fences)(self.device, 1, &fence, 1, u64::MAX) };
+
+        let mut out = vec![0i32; m * n];
+        unsafe {
+            let mut mp: *mut c_void = ptr::null_mut();
+            (self.vk_map_mem)(self.device, mem_c, 0, c_bytes as u64, 0, &mut mp);
+            ptr::copy_nonoverlapping(mp as *const u8, out.as_mut_ptr() as *mut u8, c_bytes);
+            (self.vk_unmap_mem)(self.device, mem_c);
+
+            (self.vk_destroy_fence)(self.device, fence, ptr::null());
+            (self.vk_destroy_cpool)(self.device, cpool, ptr::null());
+            (self.vk_destroy_dpool)(self.device, dpool, ptr::null());
+            (self.vk_destroy_pipe)(self.device, pipeline, ptr::null());
+            (self.vk_destroy_pl)(self.device, pipe_layout, ptr::null());
+            (self.vk_destroy_dsl)(self.device, dsl, ptr::null());
+            (self.vk_destroy_shader)(self.device, shader, ptr::null());
+            (self.vk_destroy_buffer)(self.device, buf_w, ptr::null());
+            (self.vk_free_mem)(self.device, mem_w, ptr::null());
+            (self.vk_destroy_buffer)(self.device, buf_x, ptr::null());
+            (self.vk_free_mem)(self.device, mem_x, ptr::null());
+            (self.vk_destroy_buffer)(self.device, buf_c, ptr::null());
+            (self.vk_free_mem)(self.device, mem_c, ptr::null());
         }
         Ok(out)
     }

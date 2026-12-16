@@ -5,7 +5,8 @@ use std::time::Instant;
 use crate::cuda_rt::CudaRuntime;
 use crate::gpu_ptx::{
     compile_array_fold_ptx, compile_array_map_f32_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx,
-    compile_gemm_i8_ptx, compile_gemm_i8_tensorcore_ptx,
+    compile_gemm_i8_ptx, compile_gemm_i8_tc_v2_ptx, compile_gemm_i8_tensorcore_ptx,
+    compile_gemm_w4a8_tensorcore_ptx,
 };
 use crate::ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, Op, Program, ProgramKind};
 use crate::jit::JitCode;
@@ -775,11 +776,101 @@ pub fn run_heterogeneous_showcase(
                 hybrid_gpu_pct: 100,
                 winner: "TENSOR CORE (sm_89)".into(),
                 metric_note: format!(
-                    "TC: {:.1} TMAC/s ({:.1} TOPS int8! {:.0}x vs {}T CPU)",
+                    "TC-v1: {:.1} TMAC/s ({:.1} TOPS int8! {:.0}x vs {}T CPU)",
                     big_tmac,
                     big_tmac * 2.0,
                     est_cpu_mt / big_ms,
                     cpu_threads
+                ),
+            });
+
+            // Tensor Core V2: cp.async Double-Buffered 128x64x64 + Fused ReLU Epilogue!
+            let tc2 = rt.load_ptx(&compile_gemm_i8_tc_v2_ptx(&sm), "noema_gpu_gemm_i8_tc_v2")?;
+            let launch_tc2 = |w_ptr: u64, x_ptr: u64, c_ptr: u64, rows: u32, cols: u32, k4: u32, fuse_relu: u32| -> Result<(), String> {
+                let (mut pw, mut px, mut pc, mut pm, mut pn, mut pk4, mut pfr) =
+                    (w_ptr, x_ptr, c_ptr, rows, cols, k4, fuse_relu);
+                let grid = ((rows + 127) / 128) * ((cols + 63) / 64);
+                let mut args: [*mut c_void; 7] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pn as *mut _ as *mut c_void,
+                    &mut pk4 as *mut _ as *mut c_void,
+                    &mut pfr as *mut _ as *mut c_void,
+                ];
+                tc2.launch(grid, 256, ptr::null_mut(), &mut args)
+            };
+            // Verify bit-exact parity of TC-V2 (cp.async 128x64x64) on the 537M MAC layer!
+            launch_tc2(d_w.ptr, d_x.ptr, d_c.ptr, m as u32, batch as u32, (k / 4) as u32, 0)?;
+            rt.sync()?;
+            rt.copy_dtoh(gpu_out, &d_c)?;
+            assert_eq!(gpu_out, cpu_out.as_slice(), "GPU TC-V2 cp.async GemmI8 mismatch vs CPU!");
+
+            let _ = rt.time_gpu_ms(|| launch_tc2(dw_big.ptr, dx_big.ptr, dc_big.ptr, lm as u32, ln as u32, (lk / 4) as u32, 1))?;
+            let mut v2_times = [0.0; 7];
+            for t in &mut v2_times {
+                *t = rt.time_gpu_ms(|| launch_tc2(dw_big.ptr, dx_big.ptr, dc_big.ptr, lm as u32, ln as u32, (lk / 4) as u32, 1))?;
+            }
+            v2_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let v2_ms = v2_times[3];
+            let v2_tmac = big_macs / (v2_ms * 1e9);
+            rows.push(HeteroBenchRow {
+                workload: "TC-V2 cp.async".into(),
+                cpu_1t_ms: est_cpu_1t,
+                cpu_mt_ms: est_cpu_mt,
+                gpu_vram_ms: v2_ms,
+                gpu_e2e_ms: v2_ms,
+                hybrid_ms: v2_ms,
+                hybrid_gpu_pct: 100,
+                winner: "TC-V2 (cp.async+ReLU)".into(),
+                metric_note: format!(
+                    "TC-v2: {:.1} TMAC/s ({:.1} TOPS int8! {:.0}x vs {}T CPU)",
+                    v2_tmac,
+                    v2_tmac * 2.0,
+                    est_cpu_mt / v2_ms,
+                    cpu_threads
+                ),
+            });
+
+            // W4A8 Packed 4-bit Weight Tensor Core (2x less VRAM!) at LLM 8.6B MAC scale
+            let tc_w4 = rt.load_ptx(&compile_gemm_w4a8_tensorcore_ptx(&sm), "noema_gpu_gemm_w4a8_tc")?;
+            let dw4_big = rt.alloc_bytes((lm * lk) / 2)?; // HALF the VRAM of int8!
+            let launch_w4 = || -> Result<(), String> {
+                let (mut pw, mut px, mut pc, mut pm, mut pn, mut pk8) =
+                    (dw4_big.ptr, dx_big.ptr, dc_big.ptr, lm as u32, ln as u32, (lk / 8) as u32);
+                let grid = ((lm as u32 + 63) / 64) * ((ln as u32 + 31) / 32);
+                let mut args: [*mut c_void; 6] = [
+                    &mut pw as *mut _ as *mut c_void,
+                    &mut px as *mut _ as *mut c_void,
+                    &mut pc as *mut _ as *mut c_void,
+                    &mut pm as *mut _ as *mut c_void,
+                    &mut pn as *mut _ as *mut c_void,
+                    &mut pk8 as *mut _ as *mut c_void,
+                ];
+                tc_w4.launch(grid, 128, ptr::null_mut(), &mut args)
+            };
+            let _ = rt.time_gpu_ms(launch_w4)?;
+            let mut w4_times = [0.0; 7];
+            for t in &mut w4_times {
+                *t = rt.time_gpu_ms(launch_w4)?;
+            }
+            w4_times.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let w4_ms = w4_times[3];
+            let w4_tmac = big_macs / (w4_ms * 1e9);
+            rows.push(HeteroBenchRow {
+                workload: "W4A8-TC (4-bit W)".into(),
+                cpu_1t_ms: est_cpu_1t,
+                cpu_mt_ms: est_cpu_mt,
+                gpu_vram_ms: w4_ms,
+                gpu_e2e_ms: w4_ms,
+                hybrid_ms: w4_ms,
+                hybrid_gpu_pct: 100,
+                winner: "W4A8 TC (2x smaller!)".into(),
+                metric_note: format!(
+                    "W4A8: {:.1} TMAC/s ({:.1} TOPS | 8MB vs 16MB VRAM)",
+                    w4_tmac,
+                    w4_tmac * 2.0
                 ),
             });
         }

@@ -1,4 +1,4 @@
-use crate::ir::{Graph, Op, Program, ProgramKind};
+use crate::ir::{CombineOp, Graph, Op, Program, ProgramKind};
 
 /// ARM64 / AArch64 condition codes (4-bit field).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -163,6 +163,93 @@ impl Arm64Asm {
     pub fn cmp(&mut self, rn: u32, rm: u32) {
         self.emit(0xEB00_001F | (rm << 16) | (rn << 5), || format!("cmp x{rn}, x{rm}"));
     }
+    pub fn cmp_imm(&mut self, rn: u32, imm12: u32) {
+        self.emit(
+            0xF100_001F | ((imm12 & 0xFFF) << 10) | (rn << 5),
+            || format!("cmp x{rn}, #{imm12}"),
+        );
+    }
+    pub fn madd(&mut self, rd: u32, rn: u32, rm: u32, ra: u32) {
+        self.emit(
+            0x9B00_0000 | (rm << 16) | (ra << 10) | (rn << 5) | rd,
+            || format!("madd x{rd}, x{rn}, x{rm}, x{ra}"),
+        );
+    }
+    pub fn b_cond_placeholder(&mut self, cond: ArmCond) -> usize {
+        let pos = self.words.len();
+        self.emit(0x5400_0000 | (cond as u32), || format!("b.{cond:?} <patch>"));
+        pos
+    }
+    pub fn patch_b_cond(&mut self, pos: usize, target: usize) {
+        let rel = (target as isize) - (pos as isize);
+        let cond = self.words[pos] & 0xF;
+        self.words[pos] = 0x5400_0000 | (((rel as u32) & 0x7_FFFF) << 5) | cond;
+    }
+    pub fn b_to(&mut self, target: usize) {
+        let pos = self.words.len();
+        let rel = (target as isize) - (pos as isize);
+        self.emit(0x1400_0000 | ((rel as u32) & 0x03FF_FFFF), || format!("b #{rel}"));
+    }
+    pub fn ldrsb_x(&mut self, rt: u32, rn: u32) {
+        self.emit(0x3980_0000 | (rn << 5) | rt, || format!("ldrsb x{rt}, [x{rn}]"));
+    }
+    // --- 128-bit ARM64 NEON SIMD float32 instructions (.4S / S) ---
+    pub fn ldr_q(&mut self, vt: u32, rn: u32) {
+        self.emit(0x3DC0_0000 | (rn << 5) | vt, || format!("ldr q{vt}, [x{rn}]"));
+    }
+    pub fn str_q(&mut self, vt: u32, rn: u32) {
+        self.emit(0x3D80_0000 | (rn << 5) | vt, || format!("str q{vt}, [x{rn}]"));
+    }
+    pub fn ldr_s(&mut self, vt: u32, rn: u32) {
+        self.emit(0xBD40_0000 | (rn << 5) | vt, || format!("ldr s{vt}, [x{rn}]"));
+    }
+    pub fn str_s(&mut self, vt: u32, rn: u32) {
+        self.emit(0xBD00_0000 | (rn << 5) | vt, || format!("str s{vt}, [x{rn}]"));
+    }
+    pub fn fmov_s_w(&mut self, vd: u32, rn: u32) {
+        self.emit(0x1E27_0000 | (rn << 5) | vd, || format!("fmov s{vd}, w{rn}"));
+    }
+    pub fn dup_4s_elem0(&mut self, vd: u32, vn: u32) {
+        self.emit(0x4E04_0400 | (vn << 5) | vd, || format!("dup v{vd}.4s, v{vn}.s[0]"));
+    }
+    pub fn mov_v16b(&mut self, vd: u32, vn: u32) {
+        if vd != vn {
+            self.emit(
+                0x4EA0_1C00 | (vn << 16) | (vn << 5) | vd,
+                || format!("mov v{vd}.16b, v{vn}.16b"),
+            );
+        }
+    }
+    pub fn fadd_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4E20_D400 | (vm << 16) | (vn << 5) | vd, || format!("fadd v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fsub_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4EA0_D400 | (vm << 16) | (vn << 5) | vd, || format!("fsub v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fmul_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x6E20_DC00 | (vm << 16) | (vn << 5) | vd, || format!("fmul v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fdiv_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x6E20_FC00 | (vm << 16) | (vn << 5) | vd, || format!("fdiv v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fmla_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4E20_CC00 | (vm << 16) | (vn << 5) | vd, || format!("fmla v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fmax_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4E20_F400 | (vm << 16) | (vn << 5) | vd, || format!("fmax v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fmin_4s(&mut self, vd: u32, vn: u32, vm: u32) {
+        self.emit(0x4EA0_F400 | (vm << 16) | (vn << 5) | vd, || format!("fmin v{vd}.4s, v{vn}.4s, v{vm}.4s"));
+    }
+    pub fn fabs_4s(&mut self, vd: u32, vn: u32) {
+        self.emit(0x4EA0_F800 | (vn << 5) | vd, || format!("fabs v{vd}.4s, v{vn}.4s"));
+    }
+    pub fn fneg_4s(&mut self, vd: u32, vn: u32) {
+        self.emit(0x6EA0_F800 | (vn << 5) | vd, || format!("fneg v{vd}.4s, v{vn}.4s"));
+    }
+    pub fn fsqrt_4s(&mut self, vd: u32, vn: u32) {
+        self.emit(0x6EA1_F800 | (vn << 5) | vd, || format!("fsqrt v{vd}.4s, v{vn}.4s"));
+    }
     pub fn csel(&mut self, rd: u32, rn: u32, rm: u32, cond: ArmCond) {
         self.emit(
             0x9A80_0000 | (rm << 16) | ((cond as u32) << 12) | (rn << 5) | rd,
@@ -208,13 +295,16 @@ impl Arm64Asm {
     }
 }
 
-/// Compile ANY pure integer NOEMA `Scalar` or `InPlaceTuple` `.nma` program directly to native
-/// AArch64 / ARM64 + NEON 32-bit machine code (AAPCS64)!
+/// Compile ANY NOEMA `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, or `ArrayMapF32` (NEON 4x f32!)
+/// `.nma` program directly to native AArch64 / ARM64 + NEON 32-bit machine code (AAPCS64)!
 pub fn compile_program_arm64(prog: &Program, record_notes: bool) -> Result<Arm64Asm, String> {
     prog.validate()?;
+    if matches!(prog.kind, ProgramKind::ArrayMapF32 { .. }) {
+        return compile_map_f32_arm64_neon(prog, record_notes);
+    }
     let g = prog.graph.compact();
     if g.nodes.iter().any(|op| op.is_float()) {
-        return Err("use compile_map_f32_arm64 for f32 graphs".into());
+        return Err("float ops require ArrayMapF32 program kind in ARM64 backend".into());
     }
 
     let mut asm = Arm64Asm::new(record_notes);
@@ -270,8 +360,201 @@ pub fn compile_program_arm64(prog: &Program, record_notes: bool) -> Result<Arm64
             asm.ret();
             Ok(asm)
         }
-        other => Err(format!("ARM64 backend currently supports Scalar and InPlaceTuple (got {other:?})")),
+        ProgramKind::ArrayFold { init, combine, .. } => {
+            // AAPCS64: X0 = ptr (*const i64), X1 = len (usize), X2 = p0 (i64), X3 = p1 (i64) -> X0 = acc
+            asm.mov_imm64(4, *init as u64); // X4 = acc
+            let loop_head = asm.words.len();
+            asm.cmp_imm(1, 0);
+            let br_exit = asm.b_cond_placeholder(ArmCond::Eq);
+            asm.ldr_u64(5, 0, 0); // X5 = *ptr
+            let mut last_use = vec![0usize; g.nodes.len()];
+            for (i, op) in g.nodes.iter().enumerate() {
+                for c in op.children() {
+                    last_use[c as usize] = i;
+                }
+            }
+            for &o in &g.outputs {
+                last_use[o as usize] = g.nodes.len();
+            }
+            let mut free: Vec<u32> = (6..16u32).rev().collect();
+            let mut active: Vec<(usize, u32)> = Vec::new();
+            let mut reg_map = Vec::with_capacity(g.nodes.len());
+            emit_arm64_dag(&mut asm, &g, &[5, 2, 3], &last_use, &mut free, &mut active, &mut reg_map)?;
+            let val_r = reg_map[g.outputs[0] as usize];
+            match combine {
+                CombineOp::Add => asm.add(4, 4, val_r),
+                CombineOp::Xor => asm.eor(4, 4, val_r),
+                CombineOp::BitOr => asm.orr(4, 4, val_r),
+                CombineOp::BitAnd => asm.and(4, 4, val_r),
+                CombineOp::MinS => {
+                    asm.cmp(val_r, 4);
+                    asm.csel(4, val_r, 4, ArmCond::Lt);
+                }
+                CombineOp::MaxS => {
+                    asm.cmp(val_r, 4);
+                    asm.csel(4, val_r, 4, ArmCond::Gt);
+                }
+            }
+            asm.add_imm(0, 0, 8);
+            asm.sub_imm(1, 1, 1);
+            asm.b_to(loop_head);
+            let exit_pc = asm.words.len();
+            asm.patch_b_cond(br_exit, exit_pc);
+            asm.mov_reg(0, 4);
+            asm.ret();
+            Ok(asm)
+        }
+        ProgramKind::DotI8 { .. } => {
+            // AAPCS64: X0 = a (*const i8), X1 = b (*const i8), X2 = len (usize) -> X0 = i64 dot product
+            asm.mov_imm64(3, 0); // X3 = sum
+            let loop_head = asm.words.len();
+            asm.cmp_imm(2, 0);
+            let br_exit = asm.b_cond_placeholder(ArmCond::Eq);
+            asm.ldrsb_x(4, 0);
+            asm.ldrsb_x(5, 1);
+            asm.madd(3, 4, 5, 3);
+            asm.add_imm(0, 0, 1);
+            asm.add_imm(1, 1, 1);
+            asm.sub_imm(2, 2, 1);
+            asm.b_to(loop_head);
+            let exit_pc = asm.words.len();
+            asm.patch_b_cond(br_exit, exit_pc);
+            asm.mov_reg(0, 3);
+            asm.ret();
+            Ok(asm)
+        }
+        other => Err(format!(
+            "ARM64 backend supports Scalar, InPlaceTuple, ArrayFold, DotI8, and ArrayMapF32 (got {other:?})"
+        )),
     }
+}
+
+/// Compile ANY fused `ArrayMapF32` `.nma` graph straight into **128-bit ARM64 NEON SIMD** (`4x f32/iter`)
+/// + scalar NEON tail loop, using strictly caller-saved registers `V0..V7, V16..V31` (zero stack spills)!
+///
+/// AAPCS64 ABI: `extern "C" fn(inp: *const f32, out: *mut f32, len: usize, p0: f32)`
+/// - `X0 = inp`, `X1 = out`, `X2 = len`, `S0` (`V0.S[0]`) = `p0`
+pub fn compile_map_f32_arm64_neon(prog: &Program, record_notes: bool) -> Result<Arm64Asm, String> {
+    let g = prog.graph.compact();
+    let mut asm = Arm64Asm::new(record_notes);
+    // Broadcast p0 (in V0.S[0]) into V1.4S
+    asm.dup_4s_elem0(1, 0);
+
+    // Caller-saved NEON register pool (avoid callee-saved V8..V15!): V3..V7, V16..V31 (21 regs!).
+    // V1 = p0.4S, V2 = x.4S.
+    let mut const_pool: Vec<u32> = (16..32u32).rev().collect();
+    let mut const_regs: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    for op in &g.nodes {
+        if let Op::FConst(bits) = *op {
+            if !const_regs.contains_key(&bits) {
+                let vr = const_pool
+                    .pop()
+                    .ok_or("too many distinct FConst nodes for zero-spill NEON register pool")?;
+                asm.mov_imm64(16, bits as u64);
+                asm.fmov_s_w(vr, 16);
+                asm.dup_4s_elem0(vr, vr);
+                const_regs.insert(bits, vr);
+            }
+        }
+    }
+
+    let emit_neon_body = |asm: &mut Arm64Asm| -> Result<u32, String> {
+        let mut free: Vec<u32> = Vec::new();
+        // Reuse remaining high caller-saved regs + V3..V7
+        for r in (3..8u32).chain(const_pool.iter().copied()) {
+            free.push(r);
+        }
+        let mut last_use = vec![0usize; g.nodes.len()];
+        for (i, op) in g.nodes.iter().enumerate() {
+            for c in op.children() {
+                last_use[c as usize] = i;
+            }
+        }
+        last_use[g.outputs[0] as usize] = g.nodes.len();
+        let mut active: Vec<(usize, u32)> = Vec::new();
+        let mut vmap: Vec<u32> = Vec::with_capacity(g.nodes.len());
+
+        for (i, op) in g.nodes.iter().enumerate() {
+            let mut k = 0;
+            while k < active.len() {
+                let (owner, r) = active[k];
+                if last_use[owner] < i {
+                    active.swap_remove(k);
+                    free.push(r);
+                } else {
+                    k += 1;
+                }
+            }
+            match *op {
+                Op::Arg(0) => {
+                    vmap.push(2); // V2 = input vector
+                    continue;
+                }
+                Op::Arg(1) => {
+                    vmap.push(1); // V1 = p0 broadcast
+                    continue;
+                }
+                Op::FConst(bits) => {
+                    vmap.push(const_regs[&bits]);
+                    continue;
+                }
+                _ => {}
+            }
+            let vd = free
+                .pop()
+                .ok_or_else(|| format!("NEON register pool exhausted at node {i}"))?;
+            active.push((i, vd));
+            match op {
+                Op::FAdd(a, b) => asm.fadd_4s(vd, vmap[*a as usize], vmap[*b as usize]),
+                Op::FSub(a, b) => asm.fsub_4s(vd, vmap[*a as usize], vmap[*b as usize]),
+                Op::FMul(a, b) => asm.fmul_4s(vd, vmap[*a as usize], vmap[*b as usize]),
+                Op::FDiv(a, b) => asm.fdiv_4s(vd, vmap[*a as usize], vmap[*b as usize]),
+                Op::FFma(a, b, c) => {
+                    asm.mov_v16b(vd, vmap[*c as usize]);
+                    asm.fmla_4s(vd, vmap[*a as usize], vmap[*b as usize]);
+                }
+                Op::FMin(a, b) => asm.fmin_4s(vd, vmap[*a as usize], vmap[*b as usize]),
+                Op::FMax(a, b) => asm.fmax_4s(vd, vmap[*a as usize], vmap[*b as usize]),
+                Op::FAbs(a) => asm.fabs_4s(vd, vmap[*a as usize]),
+                Op::FNeg(a) => asm.fneg_4s(vd, vmap[*a as usize]),
+                Op::FSqrt(a) => asm.fsqrt_4s(vd, vmap[*a as usize]),
+                other => return Err(format!("unsupported op {other:?} in ARM64 NEON ArrayMapF32")),
+            }
+            vmap.push(vd);
+        }
+        Ok(vmap[g.outputs[0] as usize])
+    };
+
+    // Main 4-wide NEON vector loop (128-bit Q loads/stores)
+    let vec_head = asm.words.len();
+    asm.cmp_imm(2, 4);
+    let br_tail = asm.b_cond_placeholder(ArmCond::Cc); // unsigned < 4
+    asm.ldr_q(2, 0);
+    let out_v = emit_neon_body(&mut asm)?;
+    asm.str_q(out_v, 1);
+    asm.add_imm(0, 0, 16);
+    asm.add_imm(1, 1, 16);
+    asm.sub_imm(2, 2, 4);
+    asm.b_to(vec_head);
+
+    // Scalar tail loop (handles len % 4 remaining elements cleanly)
+    let tail_head = asm.words.len();
+    asm.patch_b_cond(br_tail, tail_head);
+    asm.cmp_imm(2, 0);
+    let br_done = asm.b_cond_placeholder(ArmCond::Eq);
+    asm.ldr_s(2, 0);
+    asm.dup_4s_elem0(2, 2);
+    let out_s = emit_neon_body(&mut asm)?;
+    asm.str_s(out_s, 1);
+    asm.add_imm(0, 0, 4);
+    asm.add_imm(1, 1, 4);
+    asm.sub_imm(2, 2, 1);
+    asm.b_to(tail_head);
+
+    let done_pc = asm.words.len();
+    asm.patch_b_cond(br_done, done_pc);
+    asm.ret();
+    Ok(asm)
 }
 
 fn emit_arm64_dag(
@@ -508,6 +791,106 @@ pub fn emit_arm64_elf64_obj(symbol: &str, prog: &Program) -> Result<Vec<u8>, Str
     Ok(elf)
 }
 
+/// Emit a real Apple Silicon **Mach-O 64-bit `CPU_TYPE_ARM64`** relocatable `.o` object file!
+/// Links natively on macOS M1/M2/M3/M4 via `cc -shared -o libnoema.dylib out.o` with ZERO dependencies!
+pub fn emit_arm64_macho_obj(symbol: &str, prog: &Program) -> Result<Vec<u8>, String> {
+    let asm = compile_program_arm64(prog, false)?;
+    let text = asm.to_bytes();
+
+    // Mach-O 64-bit layout:
+    //   [0..32)    mach_header_64 (32 bytes, ncmds=3, sizeofcmds=200)
+    //   [32..184)  LC_SEGMENT_64 (72 bytes) + 1x section_64 __TEXT,__text (80 bytes) = 152 bytes
+    //   [184..208) LC_BUILD_VERSION (24 bytes, PLATFORM_MACOS, 13.0)
+    //   [208..232) LC_SYMTAB (24 bytes)
+    //   [232..)    __text raw ARM64 machine code (4-byte aligned, 8-byte aligned start)
+    //   [symoff..) 1x nlist_64 (16 bytes) for `_{symbol}` (N_SECT | N_EXT, sect=1)
+    //   [stroff..) string table: "\0_{symbol}\0" padded to 4-byte multiple
+    let text_off = 232usize;
+    let symoff = (text_off + text.len() + 7) & !7;
+    let stroff = symoff + 16;
+
+    let mut strtab = Vec::with_capacity(symbol.len() + 6);
+    strtab.push(0); // index 0 = empty string
+    strtab.push(b'_'); // macOS Mach-O C ABI leading underscore
+    strtab.extend_from_slice(symbol.as_bytes());
+    strtab.push(0);
+    while strtab.len() % 4 != 0 {
+        strtab.push(0);
+    }
+
+    let mut out = Vec::with_capacity(stroff + strtab.len());
+    // 1. mach_header_64 (32 bytes)
+    out.extend_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
+    out.extend_from_slice(&0x0100_000Cu32.to_le_bytes()); // CPU_TYPE_ARM64
+    out.extend_from_slice(&0x0000_0000u32.to_le_bytes()); // CPU_SUBTYPE_ARM64_ALL
+    out.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
+    out.extend_from_slice(&3u32.to_le_bytes()); // ncmds = 3
+    out.extend_from_slice(&200u32.to_le_bytes()); // sizeofcmds = 152 + 24 + 24
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
+
+    // 2. LC_SEGMENT_64 (72 bytes) + 1x section_64 (80 bytes) = 152 bytes
+    out.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+    out.extend_from_slice(&152u32.to_le_bytes()); // cmdsize
+    out.extend_from_slice(&[0u8; 16]); // segname = "" for MH_OBJECT
+    out.extend_from_slice(&0u64.to_le_bytes()); // vmaddr
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes()); // vmsize
+    out.extend_from_slice(&(text_off as u64).to_le_bytes()); // fileoff
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes()); // filesize
+    out.extend_from_slice(&7u32.to_le_bytes()); // maxprot = RWX
+    out.extend_from_slice(&7u32.to_le_bytes()); // initprot = RWX
+    out.extend_from_slice(&1u32.to_le_bytes()); // nsects = 1
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+
+    // section_64 (__TEXT, __text)
+    let mut sectname = [0u8; 16];
+    sectname[..6].copy_from_slice(b"__text");
+    let mut segname = [0u8; 16];
+    segname[..6].copy_from_slice(b"__TEXT");
+    out.extend_from_slice(&sectname);
+    out.extend_from_slice(&segname);
+    out.extend_from_slice(&0u64.to_le_bytes()); // addr
+    out.extend_from_slice(&(text.len() as u64).to_le_bytes()); // size
+    out.extend_from_slice(&(text_off as u32).to_le_bytes()); // offset
+    out.extend_from_slice(&2u32.to_le_bytes()); // align = 2^2 = 4 bytes
+    out.extend_from_slice(&0u32.to_le_bytes()); // reloff
+    out.extend_from_slice(&0u32.to_le_bytes()); // nreloc
+    out.extend_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
+    out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+
+    // 3. LC_BUILD_VERSION (24 bytes, macOS 13.0)
+    out.extend_from_slice(&0x32u32.to_le_bytes()); // LC_BUILD_VERSION
+    out.extend_from_slice(&24u32.to_le_bytes()); // cmdsize
+    out.extend_from_slice(&1u32.to_le_bytes()); // PLATFORM_MACOS
+    out.extend_from_slice(&0x000D_0000u32.to_le_bytes()); // minos 13.0.0
+    out.extend_from_slice(&0x000D_0000u32.to_le_bytes()); // sdk 13.0.0
+    out.extend_from_slice(&0u32.to_le_bytes()); // ntools = 0
+
+    // 4. LC_SYMTAB (24 bytes)
+    out.extend_from_slice(&0x02u32.to_le_bytes()); // LC_SYMTAB
+    out.extend_from_slice(&24u32.to_le_bytes()); // cmdsize
+    out.extend_from_slice(&(symoff as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // nsyms = 1
+    out.extend_from_slice(&(stroff as u32).to_le_bytes());
+    out.extend_from_slice(&(strtab.len() as u32).to_le_bytes());
+
+    debug_assert_eq!(out.len(), text_off);
+    out.extend_from_slice(&text);
+    out.resize(symoff, 0);
+
+    // 5. nlist_64 (16 bytes)
+    out.extend_from_slice(&1u32.to_le_bytes()); // n_strx = 1 ("_symbol")
+    out.push(0x0F); // N_SECT (0x0E) | N_EXT (0x01)
+    out.push(1); // n_sect = 1 (__TEXT,__text)
+    out.extend_from_slice(&0u16.to_le_bytes()); // n_desc
+    out.extend_from_slice(&0u64.to_le_bytes()); // n_value = 0
+
+    out.extend_from_slice(&strtab);
+    Ok(out)
+}
+
 /// Architectural AArch64 + NEON instruction decoder & functional verifier!
 /// Decodes and executes the ACTUAL emitted 32-bit ARM64 machine-code words bitfield-by-bitfield
 /// so x86-64 hosts & CI can prove bit-exact ARM64 instruction encodings without needing ARM hardware!
@@ -540,7 +923,15 @@ pub fn emulate_arm64(words: &[u32], args: &[u64], mem: &mut [u64]) -> Result<u64
         }
     };
 
-    for &w in words {
+    // Program-counter loop so branches (ArrayFold, DotI8, NEON loops) execute accurately too!
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+    while pc < words.len() {
+        steps += 1;
+        if steps > 10_000_000 {
+            return Err("ARM64 emulator step limit exceeded".into());
+        }
+        let w = words[pc];
         if w == 0xD65F_03C0 {
             return Ok(x[0]); // RET
         }
@@ -549,6 +940,38 @@ pub fn emulate_arm64(words: &[u32], args: &[u64], mem: &mut [u64]) -> Result<u64
         let rm = (w >> 16) & 31;
         let vn = rd_reg(&x, rn);
         let vm = rd_reg(&x, rm);
+
+        // Conditional branch B.cond imm19
+        if (w & 0xFF00_0010) == 0x5400_0000 {
+            let cond = w & 0xF;
+            let raw = ((w >> 5) & 0x7_FFFF) as i32;
+            let rel = ((raw << 13) >> 13) as isize;
+            if eval_cond(cond, fl_n, fl_z, fl_c, fl_v) {
+                pc = ((pc as isize) + rel) as usize;
+                continue;
+            }
+            pc += 1;
+            continue;
+        }
+        // Unconditional branch B imm26
+        if (w & 0xFC00_0000) == 0x1400_0000 {
+            let raw = (w & 0x03FF_FFFF) as i32;
+            let rel = ((raw << 6) >> 6) as isize;
+            pc = ((pc as isize) + rel) as usize;
+            continue;
+        }
+        // SUBS (immediate) -> CMP Xn, #imm12
+        if (w & 0xFFC0_0000) == 0xF100_0000 {
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let res = vn.wrapping_sub(imm12);
+            fl_n = (res as i64) < 0;
+            fl_z = res == 0;
+            fl_c = vn >= imm12;
+            fl_v = (((vn ^ imm12) & (vn ^ res)) as i64) < 0;
+            wr_reg(&mut x, rd, res);
+            pc += 1;
+            continue;
+        }
 
         // MOVZ / MOVK
         if (w & 0xFF80_0000) == 0xD280_0000 {
@@ -646,6 +1069,210 @@ pub fn emulate_arm64(words: &[u32], args: &[u64], mem: &mut [u64]) -> Result<u64
         } else {
             return Err(format!("unhandled ARM64 word 0x{w:08x}"));
         }
+        pc += 1;
     }
     Ok(x[0])
+}
+
+/// Architectural 128-bit ARM64 NEON SIMD float32 + byte-memory functional verifier!
+/// Decodes and executes emitted 32-bit NEON (`LDR Q/S`, `STR Q/S`, `DUP.4S`, `FADD.4S`, `FMUL.4S`,
+/// `FMLA.4S`, `FDIV.4S`, `FABS.4S`, `FSQRT.4S`, `FMIN.4S`, `FMAX.4S`, `LDRSB`) bitfield-by-bitfield!
+pub fn emulate_arm64_neon_f32(words: &[u32], inp: &[f32], p0: f32) -> Result<Vec<f32>, String> {
+    let n = inp.len();
+    let mut out = vec![0.0f32; n];
+    // Map virtual byte addresses: inp at [0..n*4), out at [0x1000_0000..0x1000_0000 + n*4)
+    const OUT_BASE: u64 = 0x1000_0000;
+    let mut x = [0u64; 32];
+    x[0] = 0; // inp ptr
+    x[1] = OUT_BASE; // out ptr
+    x[2] = n as u64; // len
+    let mut v = [[0.0f32; 4]; 32];
+    v[0][0] = p0;
+    let (mut fl_n, mut fl_z, mut fl_c, mut fl_v) = (false, false, false, false);
+
+    let rd_x = |regs: &[u64; 32], idx: u32| if idx == 31 { 0 } else { regs[idx as usize] };
+    let wr_x = |regs: &mut [u64; 32], idx: u32, val: u64| {
+        if idx != 31 {
+            regs[idx as usize] = val;
+        }
+    };
+    let eval_cond = |cond: u32, n: bool, z: bool, c: bool, v: bool| -> bool {
+        match cond {
+            0x0 => z,
+            0x1 => !z,
+            0x2 => c,
+            0x3 => !c,
+            0xA => n == v,
+            0xB => n != v,
+            _ => false,
+        }
+    };
+
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+    while pc < words.len() {
+        steps += 1;
+        if steps > 10_000_000 {
+            return Err("ARM64 NEON emulator step limit exceeded".into());
+        }
+        let w = words[pc];
+        if w == 0xD65F_03C0 {
+            return Ok(out);
+        }
+        let rd = (w & 31) as usize;
+        let rn = ((w >> 5) & 31) as usize;
+        let rm = ((w >> 16) & 31) as usize;
+
+        if (w & 0xFF00_0010) == 0x5400_0000 {
+            let cond = w & 0xF;
+            let raw = ((w >> 5) & 0x7_FFFF) as i32;
+            let rel = ((raw << 13) >> 13) as isize;
+            if eval_cond(cond, fl_n, fl_z, fl_c, fl_v) {
+                pc = ((pc as isize) + rel) as usize;
+                continue;
+            }
+        } else if (w & 0xFC00_0000) == 0x1400_0000 {
+            let raw = (w & 0x03FF_FFFF) as i32;
+            let rel = ((raw << 6) >> 6) as isize;
+            pc = ((pc as isize) + rel) as usize;
+            continue;
+        } else if (w & 0xFFC0_0000) == 0xF100_0000 {
+            let vn = rd_x(&x, rn as u32);
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let res = vn.wrapping_sub(imm12);
+            fl_n = (res as i64) < 0;
+            fl_z = res == 0;
+            fl_c = vn >= imm12;
+            fl_v = (((vn ^ imm12) & (vn ^ res)) as i64) < 0;
+            wr_x(&mut x, rd as u32, res);
+        } else if (w & 0xFF80_0000) == 0xD280_0000 {
+            let hw = (w >> 21) & 3;
+            let imm = ((w >> 5) & 0xFFFF) as u64;
+            wr_x(&mut x, rd as u32, imm << (hw * 16));
+        } else if (w & 0xFF80_0000) == 0xF280_0000 {
+            let hw = (w >> 21) & 3;
+            let imm = ((w >> 5) & 0xFFFF) as u64;
+            let mask = !(0xFFFFu64 << (hw * 16));
+            let cur = rd_x(&x, rd as u32);
+            wr_x(&mut x, rd as u32, (cur & mask) | (imm << (hw * 16)));
+        } else if (w & 0xFFC0_0000) == 0x9100_0000 {
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let val = rd_x(&x, rn as u32).wrapping_add(imm12);
+            wr_x(&mut x, rd as u32, val);
+        } else if (w & 0xFFC0_0000) == 0xD100_0000 {
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            let val = rd_x(&x, rn as u32).wrapping_sub(imm12);
+            wr_x(&mut x, rd as u32, val);
+        } else if (w & 0xFFFF_FC00) == 0x1E27_0000 {
+            v[rd][0] = f32::from_bits(rd_x(&x, rn as u32) as u32); // FMOV Sd, Wn
+        } else if (w & 0xFFFF_FC00) == 0x4E04_0400 {
+            let val = v[rn][0];
+            v[rd] = [val, val, val, val]; // DUP Vd.4S, Vn.S[0]
+        } else if (w & 0xFFE0_FC00) == 0x4EA0_1C00 {
+            v[rd] = v[rn]; // MOV Vd.16B, Vn.16B
+        } else if (w & 0xFFC0_0000) == 0x3DC0_0000 {
+            let idx = (rd_x(&x, rn as u32) as usize) / 4;
+            v[rd] = [inp[idx], inp[idx + 1], inp[idx + 2], inp[idx + 3]]; // LDR Q
+        } else if (w & 0xFFC0_0000) == 0x3D80_0000 {
+            let idx = ((rd_x(&x, rn as u32) - OUT_BASE) as usize) / 4;
+            out[idx..idx + 4].copy_from_slice(&v[rd]); // STR Q
+        } else if (w & 0xFFC0_0000) == 0xBD40_0000 {
+            let idx = (rd_x(&x, rn as u32) as usize) / 4;
+            v[rd] = [inp[idx], 0.0, 0.0, 0.0]; // LDR S
+        } else if (w & 0xFFC0_0000) == 0xBD00_0000 {
+            let idx = ((rd_x(&x, rn as u32) - OUT_BASE) as usize) / 4;
+            out[idx] = v[rd][0]; // STR S
+        } else if (w & 0xFFE0_FC00) == 0x4E20_D400 {
+            for k in 0..4 { v[rd][k] = v[rn][k] + v[rm][k]; } // FADD.4S
+        } else if (w & 0xFFE0_FC00) == 0x4EA0_D400 {
+            for k in 0..4 { v[rd][k] = v[rn][k] - v[rm][k]; } // FSUB.4S
+        } else if (w & 0xFFE0_FC00) == 0x6E20_DC00 {
+            for k in 0..4 { v[rd][k] = v[rn][k] * v[rm][k]; } // FMUL.4S
+        } else if (w & 0xFFE0_FC00) == 0x6E20_FC00 {
+            for k in 0..4 { v[rd][k] = v[rn][k] / v[rm][k]; } // FDIV.4S
+        } else if (w & 0xFFE0_FC00) == 0x4E20_CC00 {
+            for k in 0..4 { v[rd][k] = v[rn][k].mul_add(v[rm][k], v[rd][k]); } // FMLA.4S
+        } else if (w & 0xFFE0_FC00) == 0x4E20_F400 {
+            for k in 0..4 { v[rd][k] = v[rn][k].max(v[rm][k]); } // FMAX.4S
+        } else if (w & 0xFFE0_FC00) == 0x4EA0_F400 {
+            for k in 0..4 { v[rd][k] = v[rn][k].min(v[rm][k]); } // FMIN.4S
+        } else if (w & 0xFFFF_FC00) == 0x4EA0_F800 {
+            for k in 0..4 { v[rd][k] = v[rn][k].abs(); } // FABS.4S
+        } else if (w & 0xFFFF_FC00) == 0x6EA0_F800 {
+            for k in 0..4 { v[rd][k] = -v[rn][k]; } // FNEG.4S
+        } else if (w & 0xFFFF_FC00) == 0x6EA1_F800 {
+            for k in 0..4 { v[rd][k] = v[rn][k].sqrt(); } // FSQRT.4S
+        } else {
+            return Err(format!("unhandled ARM64 NEON word 0x{w:08x}"));
+        }
+        pc += 1;
+    }
+    Ok(out)
+}
+
+/// Functional verifier for emitted ARM64 `DotI8` machine code (`LDRSB + MADD` loop).
+pub fn emulate_arm64_dot_i8(words: &[u32], a: &[i8], b: &[i8]) -> Result<i64, String> {
+    const B_BASE: u64 = 0x1000_0000;
+    let mut x = [0u64; 32];
+    x[0] = 0;
+    x[1] = B_BASE;
+    x[2] = a.len().min(b.len()) as u64;
+    let mut fl_z = false;
+    let mut pc = 0usize;
+    let mut steps = 0usize;
+    while pc < words.len() {
+        steps += 1;
+        if steps > 10_000_000 {
+            return Err("ARM64 DotI8 emulator step limit exceeded".into());
+        }
+        let w = words[pc];
+        if w == 0xD65F_03C0 {
+            return Ok(x[0] as i64);
+        }
+        let rd = (w & 31) as usize;
+        let rn = ((w >> 5) & 31) as usize;
+        let rm = ((w >> 16) & 31) as usize;
+        if (w & 0xFF00_0010) == 0x5400_0000 {
+            let cond = w & 0xF;
+            let raw = ((w >> 5) & 0x7_FFFF) as i32;
+            let rel = ((raw << 13) >> 13) as isize;
+            if cond == 0 && fl_z {
+                pc = ((pc as isize) + rel) as usize;
+                continue;
+            }
+        } else if (w & 0xFC00_0000) == 0x1400_0000 {
+            let raw = (w & 0x03FF_FFFF) as i32;
+            let rel = ((raw << 6) >> 6) as isize;
+            pc = ((pc as isize) + rel) as usize;
+            continue;
+        } else if (w & 0xFFC0_0000) == 0xF100_0000 {
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            fl_z = x[rn] == imm12;
+        } else if (w & 0xFF80_0000) == 0xD280_0000 {
+            let hw = (w >> 21) & 3;
+            let imm = ((w >> 5) & 0xFFFF) as u64;
+            if rd != 31 { x[rd] = imm << (hw * 16); }
+        } else if (w & 0xFFC0_0000) == 0x9100_0000 {
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            if rd != 31 { x[rd] = x[rn].wrapping_add(imm12); }
+        } else if (w & 0xFFC0_0000) == 0xD100_0000 {
+            let imm12 = ((w >> 10) & 0xFFF) as u64;
+            if rd != 31 { x[rd] = x[rn].wrapping_sub(imm12); }
+        } else if (w & 0xFFC0_0000) == 0x3980_0000 {
+            let addr = x[rn];
+            let byte = if addr >= B_BASE { b[(addr - B_BASE) as usize] } else { a[addr as usize] };
+            if rd != 31 { x[rd] = (byte as i64) as u64; }
+        } else if (w & 0xFFE0_8000) == 0x9B00_0000 {
+            let ra = ((w >> 10) & 31) as usize;
+            let va = if ra == 31 { 0 } else { x[ra] };
+            if rd != 31 { x[rd] = va.wrapping_add(x[rn].wrapping_mul(x[rm])); }
+        } else if (w & 0xFFE0_FC00) == 0xAA00_0000 {
+            let vn = if rn == 31 { 0 } else { x[rn] };
+            if rd != 31 { x[rd] = vn | x[rm]; }
+        } else {
+            return Err(format!("unhandled ARM64 DotI8 word 0x{w:08x}"));
+        }
+        pc += 1;
+    }
+    Ok(x[0] as i64)
 }

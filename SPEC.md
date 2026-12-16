@@ -104,3 +104,16 @@ Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution 
 
 ### `.nmam` Merkle-Linked Multi-Function Module Format
 - Magic: `4E 4D 41 4D` (`"NMAM"`), version `0x01`, `prog_count: u32`, followed by deterministically sorted `(Hash128, byte_len: u32, .nma payload)` entries (tamper-verified on decode) and optional `(alias_utf8, Hash128)` export entries.
+
+---
+
+## 6. Native Agent Protocol (`noema mcp`) & Multi-Target Emission (v0.5)
+
+- **Model Context Protocol (`MCP 2024-11-05`):** `noema mcp` serves newline-delimited JSON-RPC 2.0 over stdio with zero external crates, exposing `noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, and `noema_compile_target`.
+- **Native Object Formats:**
+  - Windows x86-64: Zero-linker PE32+ `.dll` and COFF `.obj`
+  - Linux x86-64 / ARM64: ELF64 `ET_REL` (`EM_X86_64 = 62`, `EM_AARCH64 = 183`)
+  - Apple Silicon macOS ARM64: Mach-O 64-bit `MH_OBJECT` (`MH_MAGIC_64 = 0xFEEDFACF`, `CPU_TYPE_ARM64 = 0x0100000C`, `__TEXT,__text`, `LC_BUILD_VERSION`, `LC_SYMTAB` with `_symbol` C ABI prefix)
+  - NVIDIA GPU: PTX 7.8 (`dp4a.s32.s32`, double-buffered `cp.async.cg.shared.global` `mma.sync.aligned.m16n8k32`, packed 4-bit `W4A8`, fused Transformer kernels, and register-resident 64-bit `.nma` synthesis VM)
+  - Cross-Vendor GPU: Khronos Vulkan SPIR-V 1.0 (`ArrayMapF32`, 64-bit workgroup-reduction `ArrayFold`, universal `GemmI8`)
+

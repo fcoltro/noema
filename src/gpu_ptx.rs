@@ -930,3 +930,524 @@ pub fn compile_gemm_i8_tensorcore_ptx(sm_target: &str) -> String {
     ptx.push_str("    ret;\n}\n");
     ptx
 }
+
+/// High-Occupancy **Ada Lovelace `cp.async` Double-Buffered `128x64x64` Tensor Core GEMM**
+/// with optional **Fused ReLU Epilogue** (`p_fuse_relu = 0` for exact i64, `1` for fused `max(0, c)`):
+/// - Block = 8 warps (256 threads) in a 4x2 warp layout computing a **128x64** output tile
+/// - Each warp computes **32x32** = **16 Tensor Core `mma.sync.aligned.m16n8k32` ops per K=64 tile** (65,536 MACs/warp/tile!)
+/// - **Asynchronous L2->SMEM hardware DMA (`cp.async.cg.shared.global`, 16 bytes/inst)** overlapped
+///   with double-buffered shared memory (`stage 0 / stage 1`) — only 3 `cp.async` per thread per tile!
+/// - Zero CUDA SDK, zero cuBLAS, zero external crates!
+pub fn compile_gemm_i8_tc_v2_ptx(sm_target: &str) -> String {
+    // Shared memory per stage:
+    //   smW: 128 rows x 20 int32 (80 bytes/row, 16-byte aligned!) = 10,240 B/stage -> 20,480 B total (5,120 b32)
+    //   smX:  64 rows x 20 int32 (80 bytes/row, 16-byte aligned!) =  5,120 B/stage -> 10,240 B total (2,560 b32)
+    let mut ptx = format!(
+        ".version 7.8\n\
+         .target {sm_target}\n\
+         .address_size 64\n\n\
+         .visible .entry noema_gpu_gemm_i8_tc_v2(\n\
+             .param .u64 p_w,\n\
+             .param .u64 p_x,\n\
+             .param .u64 p_out,\n\
+             .param .u32 p_m,\n\
+             .param .u32 p_n,\n\
+             .param .u32 p_k4,\n\
+             .param .u32 p_fuse_relu\n\
+         )\n\
+         {{\n\
+             .shared .align 16 .b32 smW[5120];\n\
+             .shared .align 16 .b32 smX[2560];\n\
+             .reg .u32 %r_tid, %r_ctaid, %m, %n, %k4, %fuse_relu, %grid_n, %bx, %by, %bm, %bn;\n\
+             .reg .u32 %warp_id, %lane, %wy, %wx, %gid, %tg, %tx4, %ty4, %wm0, %wn0;\n\
+             .reg .u32 %kt, %kt_next, %kidx, %rc, %sz, %stage, %next_stage, %sm_i, %out_r, %out_c;\n\
+             .reg .b32 %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7;\n\
+             .reg .b32 %b0, %b1, %b2, %b3, %b4, %b5, %b6, %b7;\n\
+             .reg .s32 %c00_0, %c00_1, %c00_2, %c00_3, %c01_0, %c01_1, %c01_2, %c01_3;\n\
+             .reg .s32 %c02_0, %c02_1, %c02_2, %c02_3, %c03_0, %c03_1, %c03_2, %c03_3;\n\
+             .reg .s32 %c10_0, %c10_1, %c10_2, %c10_3, %c11_0, %c11_1, %c11_2, %c11_3;\n\
+             .reg .s32 %c12_0, %c12_1, %c12_2, %c12_3, %c13_0, %c13_1, %c13_2, %c13_3;\n\
+             .reg .s32 %val_out;\n\
+             .reg .u64 %pw, %px, %pout, %smW_base, %smX_base, %smW_ld0, %smX_ld0, %smW_f0, %smX_f0;\n\
+             .reg .u64 %smW_ld, %smX_ld, %smW_f, %smX_f, %st_off_w, %st_off_x, %g_off, %g_addr, %safe_g, %tmp64;\n\
+             .reg .s64 %sum64;\n\
+             .reg .pred %p_loop, %p_has_next, %p_k, %p_rc, %p_ok, %p_r, %p_c, %p_relu;\n\n\
+             ld.param.u64 %pw, [p_w];\n\
+             ld.param.u64 %px, [p_x];\n\
+             ld.param.u64 %pout, [p_out];\n\
+             ld.param.u32 %m, [p_m];\n\
+             ld.param.u32 %n, [p_n];\n\
+             ld.param.u32 %k4, [p_k4];\n\
+             ld.param.u32 %fuse_relu, [p_fuse_relu];\n\n\
+             mov.u32 %r_tid, %tid.x;\n\
+             mov.u32 %r_ctaid, %ctaid.x;\n\
+             add.u32 %grid_n, %n, 63;\n\
+             shr.u32 %grid_n, %grid_n, 6;\n\
+             div.u32 %by, %r_ctaid, %grid_n;\n\
+             rem.u32 %bx, %r_ctaid, %grid_n;\n\
+             shl.b32 %bm, %by, 7;\n\
+             shl.b32 %bn, %bx, 6;\n\n\
+             // 256 threads -> 64 rows x 4 (16-byte) chunks along K=64!\n\
+             and.b32 %tx4, %r_tid, 3;\n\
+             shr.u32 %ty4, %r_tid, 2;\n\
+             shr.u32 %warp_id, %r_tid, 5;\n\
+             and.b32 %lane, %r_tid, 31;\n\
+             shr.u32 %wy, %warp_id, 1;\n\
+             and.b32 %wx, %warp_id, 1;\n\
+             shr.u32 %gid, %lane, 2;\n\
+             and.b32 %tg, %lane, 3;\n\n\
+             mov.u64 %smW_base, smW;\n\
+             mov.u64 %smX_base, smX;\n\
+             // Stage-0 load offsets: row = ty4 (stride 80B), chunk = tx4 * 16B\n\
+             mul.lo.u32 %sm_i, %ty4, 80;\n\
+             mad.lo.u32 %sm_i, %tx4, 16, %sm_i;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             add.u64 %smW_ld0, %smW_base, %tmp64;\n\
+             add.u64 %smX_ld0, %smX_base, %tmp64;\n\n\
+             // Stage-0 warp MMA fragment offsets: stride 20 words = 80 bytes/row\n\
+             shl.b32 %wm0, %wy, 5;\n\
+             add.u32 %sm_i, %wm0, %gid;\n\
+             mul.lo.u32 %sm_i, %sm_i, 80;\n\
+             mad.lo.u32 %sm_i, %tg, 4, %sm_i;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             add.u64 %smW_f0, %smW_base, %tmp64;\n\n\
+             shl.b32 %wn0, %wx, 5;\n\
+             add.u32 %sm_i, %wn0, %gid;\n\
+             mul.lo.u32 %sm_i, %sm_i, 80;\n\
+             mad.lo.u32 %sm_i, %tg, 4, %sm_i;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             add.u64 %smX_f0, %smX_base, %tmp64;\n\n\
+             mov.s32 %c00_0, 0; mov.s32 %c00_1, 0; mov.s32 %c00_2, 0; mov.s32 %c00_3, 0;\n\
+             mov.s32 %c01_0, 0; mov.s32 %c01_1, 0; mov.s32 %c01_2, 0; mov.s32 %c01_3, 0;\n\
+             mov.s32 %c02_0, 0; mov.s32 %c02_1, 0; mov.s32 %c02_2, 0; mov.s32 %c02_3, 0;\n\
+             mov.s32 %c03_0, 0; mov.s32 %c03_1, 0; mov.s32 %c03_2, 0; mov.s32 %c03_3, 0;\n\
+             mov.s32 %c10_0, 0; mov.s32 %c10_1, 0; mov.s32 %c10_2, 0; mov.s32 %c10_3, 0;\n\
+             mov.s32 %c11_0, 0; mov.s32 %c11_1, 0; mov.s32 %c11_2, 0; mov.s32 %c11_3, 0;\n\
+             mov.s32 %c12_0, 0; mov.s32 %c12_1, 0; mov.s32 %c12_2, 0; mov.s32 %c12_3, 0;\n\
+             mov.s32 %c13_0, 0; mov.s32 %c13_1, 0; mov.s32 %c13_2, 0; mov.s32 %c13_3, 0;\n\n"
+    );
+
+    // Helper closure to emit 3 async 16-byte `cp.async.cg.shared.global` loads for tile at `kt_reg` into `stage_reg`!
+    let emit_async_tile_load = |ptx: &mut String, kt_reg: &str, smw_reg: &str, smx_reg: &str| {
+        ptx.push_str(&format!(
+            "    shl.b32 %kidx, %tx4, 2;\n\
+                 add.u32 %kidx, {kt_reg}, %kidx;\n\
+                 setp.lt.u32 %p_k, %kidx, %k4;\n\
+                 // Async 16B load W rows [0..63]\n\
+                 add.u32 %rc, %bm, %ty4;\n\
+                 setp.lt.u32 %p_rc, %rc, %m;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 selp.u32 %sz, 16, 0, %p_ok;\n\
+                 mul.wide.u32 %g_off, %rc, %k4;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %pw, %g_off;\n\
+                 selp.u64 %safe_g, %g_addr, %pw, %p_ok;\n\
+                 cp.async.cg.shared.global [{smw_reg}+0], [%safe_g], 16, %sz;\n\
+                 // Async 16B load W rows [64..127] (+64*80 = +5120B)\n\
+                 add.u32 %rc, %rc, 64;\n\
+                 setp.lt.u32 %p_rc, %rc, %m;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 selp.u32 %sz, 16, 0, %p_ok;\n\
+                 mul.wide.u32 %g_off, %rc, %k4;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %pw, %g_off;\n\
+                 selp.u64 %safe_g, %g_addr, %pw, %p_ok;\n\
+                 cp.async.cg.shared.global [{smw_reg}+5120], [%safe_g], 16, %sz;\n\
+                 // Async 16B load X cols [0..63]\n\
+                 add.u32 %rc, %bn, %ty4;\n\
+                 setp.lt.u32 %p_rc, %rc, %n;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 selp.u32 %sz, 16, 0, %p_ok;\n\
+                 mul.wide.u32 %g_off, %rc, %k4;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %px, %g_off;\n\
+                 selp.u64 %safe_g, %g_addr, %px, %p_ok;\n\
+                 cp.async.cg.shared.global [{smx_reg}+0], [%safe_g], 16, %sz;\n\
+                 cp.async.commit_group;\n"
+        ));
+    };
+
+    // PROLOGUE: prefetch tile 0 asynchronously into stage 0!
+    ptx.push_str(
+        "    mov.u32 %kt, 0;\n\
+             mov.u32 %stage, 0;\n\
+             setp.ge.u32 %p_loop, %kt, %k4;\n\
+             @%p_loop bra L_DONE;\n",
+    );
+    emit_async_tile_load(&mut ptx, "%kt", "%smW_ld0", "%smX_ld0");
+
+    // MAIN DOUBLE-BUFFERED PIPELINE LOOP (stride 16 words = 64 int8 per tile!)
+    ptx.push_str(
+        "L_KT:\n\
+             add.u32 %kt_next, %kt, 16;\n\
+             setp.lt.u32 %p_has_next, %kt_next, %k4;\n\
+             xor.b32 %next_stage, %stage, 1;\n\
+             @!%p_has_next bra L_WAIT_LAST;\n\
+             // Kick off NEXT tile into `next_stage` BEFORE waiting on current tile!\n\
+             mul.wide.u32 %st_off_w, %next_stage, 10240;\n\
+             mul.wide.u32 %st_off_x, %next_stage, 5120;\n\
+             add.u64 %smW_ld, %smW_ld0, %st_off_w;\n\
+             add.u64 %smX_ld, %smX_ld0, %st_off_x;\n",
+    );
+    emit_async_tile_load(&mut ptx, "%kt_next", "%smW_ld", "%smX_ld");
+    ptx.push_str(
+        "    cp.async.wait_group 1;\n\
+             bra L_COMP;\n\
+         L_WAIT_LAST:\n\
+             cp.async.wait_group 0;\n\
+         L_COMP:\n\
+             bar.sync 0;\n\
+             mul.wide.u32 %st_off_w, %stage, 10240;\n\
+             mul.wide.u32 %st_off_x, %stage, 5120;\n\
+             add.u64 %smW_f, %smW_f0, %st_off_w;\n\
+             add.u64 %smX_f, %smX_f0, %st_off_x;\n",
+    );
+
+    // 2 K-substeps (k_off = 0 and +32 bytes) x 8 Tensor Core MMAs = 16 MMAs = 65,536 MACs/warp!
+    for k_byte in [0u32, 32u32] {
+        ptx.push_str(&format!(
+            "    ld.shared.b32 %a0, [%smW_f+{}];\n\
+                 ld.shared.b32 %a1, [%smW_f+{}];\n\
+                 ld.shared.b32 %a2, [%smW_f+{}];\n\
+                 ld.shared.b32 %a3, [%smW_f+{}];\n\
+                 ld.shared.b32 %a4, [%smW_f+{}];\n\
+                 ld.shared.b32 %a5, [%smW_f+{}];\n\
+                 ld.shared.b32 %a6, [%smW_f+{}];\n\
+                 ld.shared.b32 %a7, [%smW_f+{}];\n\
+                 ld.shared.b32 %b0, [%smX_f+{}];\n\
+                 ld.shared.b32 %b1, [%smX_f+{}];\n\
+                 ld.shared.b32 %b2, [%smX_f+{}];\n\
+                 ld.shared.b32 %b3, [%smX_f+{}];\n\
+                 ld.shared.b32 %b4, [%smX_f+{}];\n\
+                 ld.shared.b32 %b5, [%smX_f+{}];\n\
+                 ld.shared.b32 %b6, [%smX_f+{}];\n\
+                 ld.shared.b32 %b7, [%smX_f+{}];\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c00_0,%c00_1,%c00_2,%c00_3}}, {{%a0,%a1,%a2,%a3}}, {{%b0,%b1}}, {{%c00_0,%c00_1,%c00_2,%c00_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c01_0,%c01_1,%c01_2,%c01_3}}, {{%a0,%a1,%a2,%a3}}, {{%b2,%b3}}, {{%c01_0,%c01_1,%c01_2,%c01_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c02_0,%c02_1,%c02_2,%c02_3}}, {{%a0,%a1,%a2,%a3}}, {{%b4,%b5}}, {{%c02_0,%c02_1,%c02_2,%c02_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c03_0,%c03_1,%c03_2,%c03_3}}, {{%a0,%a1,%a2,%a3}}, {{%b6,%b7}}, {{%c03_0,%c03_1,%c03_2,%c03_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c10_0,%c10_1,%c10_2,%c10_3}}, {{%a4,%a5,%a6,%a7}}, {{%b0,%b1}}, {{%c10_0,%c10_1,%c10_2,%c10_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c11_0,%c11_1,%c11_2,%c11_3}}, {{%a4,%a5,%a6,%a7}}, {{%b2,%b3}}, {{%c11_0,%c11_1,%c11_2,%c11_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c12_0,%c12_1,%c12_2,%c12_3}}, {{%a4,%a5,%a6,%a7}}, {{%b4,%b5}}, {{%c12_0,%c12_1,%c12_2,%c12_3}};\n\
+                 mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {{%c13_0,%c13_1,%c13_2,%c13_3}}, {{%a4,%a5,%a6,%a7}}, {{%b6,%b7}}, {{%c13_0,%c13_1,%c13_2,%c13_3}};\n",
+            k_byte, k_byte + 640, k_byte + 16, k_byte + 656,
+            k_byte + 1280, k_byte + 1920, k_byte + 1296, k_byte + 1936,
+            k_byte, k_byte + 16, k_byte + 640, k_byte + 656,
+            k_byte + 1280, k_byte + 1296, k_byte + 1920, k_byte + 1936,
+        ));
+    }
+
+    ptx.push_str(
+        "    bar.sync 0;\n\
+             mov.u32 %kt, %kt_next;\n\
+             mov.u32 %stage, %next_stage;\n\
+             @%p_has_next bra L_KT;\n\n\
+         L_DONE:\n\
+             setp.ne.u32 %p_relu, %fuse_relu, 0;\n",
+    );
+
+    // Epilogue: store all 32 register outputs (with optional in-register fused ReLU!)
+    let quads = [
+        (0u32, 0u32, ["%c00_0", "%c00_1", "%c00_2", "%c00_3"]),
+        (0u32, 8u32, ["%c01_0", "%c01_1", "%c01_2", "%c01_3"]),
+        (0u32, 16u32, ["%c02_0", "%c02_1", "%c02_2", "%c02_3"]),
+        (0u32, 24u32, ["%c03_0", "%c03_1", "%c03_2", "%c03_3"]),
+        (16u32, 0u32, ["%c10_0", "%c10_1", "%c10_2", "%c10_3"]),
+        (16u32, 8u32, ["%c11_0", "%c11_1", "%c11_2", "%c11_3"]),
+        (16u32, 16u32, ["%c12_0", "%c12_1", "%c12_2", "%c12_3"]),
+        (16u32, 24u32, ["%c13_0", "%c13_1", "%c13_2", "%c13_3"]),
+    ];
+    let mut lbl = 0u32;
+    for (m_off, n_off, regs) in quads {
+        let entries = [
+            (m_off, n_off, regs[0], 0u32),
+            (m_off, n_off, regs[1], 1u32),
+            (m_off + 8, n_off, regs[2], 0u32),
+            (m_off + 8, n_off, regs[3], 1u32),
+        ];
+        for (ro, no, reg, col_add) in entries {
+            lbl += 1;
+            ptx.push_str(&format!(
+                "    add.u32 %out_r, %bm, %wm0;\n\
+                     add.u32 %out_r, %out_r, %gid;\n\
+                     add.u32 %out_r, %out_r, {ro};\n\
+                     shl.b32 %out_c, %tg, 1;\n\
+                     add.u32 %out_c, %out_c, %bn;\n\
+                     add.u32 %out_c, %out_c, %wn0;\n\
+                     add.u32 %out_c, %out_c, {};\n\
+                     setp.lt.u32 %p_r, %out_r, %m;\n\
+                     setp.lt.u32 %p_c, %out_c, %n;\n\
+                     and.pred %p_ok, %p_r, %p_c;\n\
+                     @!%p_ok bra L_ST2_{lbl};\n\
+                     mov.s32 %val_out, {reg};\n\
+                     @%p_relu max.s32 %val_out, %val_out, 0;\n\
+                     cvt.s64.s32 %sum64, %val_out;\n\
+                     mul.wide.u32 %g_off, %out_r, %n;\n\
+                     cvt.u64.u32 %tmp64, %out_c;\n\
+                     add.u64 %g_off, %g_off, %tmp64;\n\
+                     shl.b64 %g_off, %g_off, 3;\n\
+                     add.u64 %g_addr, %pout, %g_off;\n\
+                     st.global.s64 [%g_addr], %sum64;\n\
+                 L_ST2_{lbl}:\n",
+                no + col_add
+            ));
+        }
+    }
+    ptx.push_str("    ret;\n}\n");
+    ptx
+}
+
+/// Pack signed 4-bit weights (`-8..+7`) into NOEMA's zero-borrow nibble-interleaved `W4` layout!
+/// Every 8 consecutive weights `[w0..w7]` pack into 4 bytes (`1 u32`):
+/// byte `b` (`0..3`) holds `w_b` in bits `0..3` and `w_{b+4}` in bits `4..7` -> **2x less VRAM!**
+pub fn pack_w4_interleaved(weights_i4: &[i8]) -> Vec<u8> {
+    assert!(weights_i4.len() % 8 == 0, "W4 length must be a multiple of 8");
+    let mut out = Vec::with_capacity(weights_i4.len() / 2);
+    for ch in weights_i4.chunks_exact(8) {
+        for b in 0..4 {
+            let lo = (ch[b] & 0x0F) as u8;
+            let hi = (ch[b + 4] & 0x0F) as u8;
+            out.push(lo | (hi << 4));
+        }
+    }
+    out
+}
+
+/// Compile **Packed 4-Bit Weight (`W4A8`: `int4` weights x `int8` activations)** NVIDIA Tensor Core PTX!
+/// Loads 2x compressed `int4` weights from VRAM, unpacks 4 signed `int4 -> int8` in parallel per
+/// register via zero-borrow algebraic bit-twiddling (`(p & 0x08080808)*31 | (p & 0x07070707)`),
+/// and feeds directly into **`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`**!
+pub fn compile_gemm_w4a8_tensorcore_ptx(sm_target: &str) -> String {
+    // 64x32 output tile, K_TILE = 32 int8s (W_packed = 4 b32 words/row -> stride 5; X = 8 b32 words/row -> stride 9)
+    let mut ptx = format!(
+        ".version 7.8\n\
+         .target {sm_target}\n\
+         .address_size 64\n\n\
+         .visible .entry noema_gpu_gemm_w4a8_tc(\n\
+             .param .u64 p_w4,\n\
+             .param .u64 p_x,\n\
+             .param .u64 p_out,\n\
+             .param .u32 p_m,\n\
+             .param .u32 p_n,\n\
+             .param .u32 p_k8\n\
+         )\n\
+         {{\n\
+             .shared .align 4 .b32 smW4[320];\n\
+             .shared .align 4 .b32 smX[288];\n\
+             .reg .u32 %r_tid, %r_ctaid, %m, %n, %k8, %k4, %grid_n, %bx, %by, %bm, %bn;\n\
+             .reg .u32 %warp_id, %lane, %wy, %wx, %gid, %tg, %ld_tx, %ld_ty, %kt8, %kidx, %rc, %sm_i;\n\
+             .reg .u32 %wm0, %wn0, %out_r, %out_c;\n\
+             .reg .b32 %tmp_ld, %p0, %p1, %p2, %p3, %u_s, %u_v, %u_hi;\n\
+             .reg .b32 %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7, %b0, %b1, %b2, %b3;\n\
+             .reg .s32 %c00_0, %c00_1, %c00_2, %c00_3, %c01_0, %c01_1, %c01_2, %c01_3;\n\
+             .reg .s32 %c10_0, %c10_1, %c10_2, %c10_3, %c11_0, %c11_1, %c11_2, %c11_3;\n\
+             .reg .u64 %pw, %px, %pout, %smW_base, %smX_base, %smW_ld, %smX_ld, %smW_frag, %smX_frag, %g_off, %g_addr, %tmp64;\n\
+             .reg .s64 %sum64;\n\
+             .reg .pred %p_kt, %p_k, %p_rc, %p_ok, %p_r, %p_c;\n\n\
+             ld.param.u64 %pw, [p_w4];\n\
+             ld.param.u64 %px, [p_x];\n\
+             ld.param.u64 %pout, [p_out];\n\
+             ld.param.u32 %m, [p_m];\n\
+             ld.param.u32 %n, [p_n];\n\
+             ld.param.u32 %k8, [p_k8];\n\
+             shl.b32 %k4, %k8, 1;\n\n\
+             mov.u32 %r_tid, %tid.x;\n\
+             mov.u32 %r_ctaid, %ctaid.x;\n\
+             add.u32 %grid_n, %n, 31;\n\
+             shr.u32 %grid_n, %grid_n, 5;\n\
+             div.u32 %by, %r_ctaid, %grid_n;\n\
+             rem.u32 %bx, %r_ctaid, %grid_n;\n\
+             shl.b32 %bm, %by, 6;\n\
+             shl.b32 %bn, %bx, 5;\n\n\
+             and.b32 %ld_tx, %r_tid, 7;\n\
+             shr.u32 %ld_ty, %r_tid, 3;\n\
+             shr.u32 %warp_id, %r_tid, 5;\n\
+             and.b32 %lane, %r_tid, 31;\n\
+             shr.u32 %wy, %warp_id, 1;\n\
+             and.b32 %wx, %warp_id, 1;\n\
+             shr.u32 %gid, %lane, 2;\n\
+             and.b32 %tg, %lane, 3;\n\n\
+             mov.u64 %smW_base, smW4;\n\
+             mov.u64 %smX_base, smX;\n\
+             // Load X (32x8 b32, stride 9)\n\
+             mad.lo.u32 %sm_i, %ld_ty, 9, %ld_tx;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smX_ld, %smX_base, %tmp64;\n\
+             // Load W4 (64x4 b32, stride 5): 128 threads -> 32 rows x 4 words (2 loads per thread!)\n\
+             shr.u32 %sm_i, %r_tid, 2;\n\
+             and.b32 %rc, %r_tid, 3;\n\
+             mad.lo.u32 %sm_i, %sm_i, 5, %rc;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smW_ld, %smW_base, %tmp64;\n\n\
+             // Warp W4 fragment offset: each thread needs 4 packed b32 words -> unpacked into 8 b32!\n\
+             // Wait: thread (gid, tg) needs k4 = tg (low 4B) and k4 = tg+4 (high 4B) -> SAME packed word index `tg`!\n\
+             // Because pack_w4_interleaved puts byte `b` in low nibble of word `w` and byte `b+4` in high nibble of word `w`!\n\
+             // Wait: pack_w4_interleaved packs 8 consecutive elements into 1 word, so word `0` has [0..3 | 4..7], word `1` has [8..11 | 12..15],\n\
+             // word `2` has [16..19 | 20..23], word `3` has [24..27 | 28..31].\n\
+             // So for tg=0..3: k4=tg is at word (tg>>1) nibble (tg&1), and k4=tg+4 is at word ((tg>>1)+2) nibble (tg&1)!\n\
+             shl.b32 %wm0, %wy, 5;\n\
+             add.u32 %sm_i, %wm0, %gid;\n\
+             mul.lo.u32 %sm_i, %sm_i, 5;\n\
+             shr.u32 %rc, %tg, 1;\n\
+             add.u32 %sm_i, %sm_i, %rc;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smW_frag, %smW_base, %tmp64;\n\n\
+             shl.b32 %wn0, %wx, 4;\n\
+             add.u32 %sm_i, %wn0, %gid;\n\
+             mad.lo.u32 %sm_i, %sm_i, 9, %tg;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smX_frag, %smX_base, %tmp64;\n\n\
+             mov.s32 %c00_0, 0; mov.s32 %c00_1, 0; mov.s32 %c00_2, 0; mov.s32 %c00_3, 0;\n\
+             mov.s32 %c01_0, 0; mov.s32 %c01_1, 0; mov.s32 %c01_2, 0; mov.s32 %c01_3, 0;\n\
+             mov.s32 %c10_0, 0; mov.s32 %c10_1, 0; mov.s32 %c10_2, 0; mov.s32 %c10_3, 0;\n\
+             mov.s32 %c11_0, 0; mov.s32 %c11_1, 0; mov.s32 %c11_2, 0; mov.s32 %c11_3, 0;\n\
+             mov.u32 %kt8, 0;\n\n\
+         L_KT:\n\
+             setp.ge.u32 %p_kt, %kt8, %k8;\n\
+             @%p_kt bra L_DONE;\n"
+    );
+
+    // Load 64 rows x 4 packed W4 words (ONLY 2 global loads per thread -> 2x less VRAM traffic!)
+    for (idx, r_off) in [0u32, 32].iter().enumerate() {
+        let sm_byte = r_off * 5 * 4;
+        ptx.push_str(&format!(
+            "    and.b32 %kidx, %r_tid, 3;\n\
+                 add.u32 %kidx, %kt8, %kidx;\n\
+                 setp.lt.u32 %p_k, %kidx, %k8;\n\
+                 shr.u32 %rc, %r_tid, 2;\n\
+                 add.u32 %rc, %bm, %rc;\n\
+                 add.u32 %rc, %rc, {r_off};\n\
+                 setp.lt.u32 %p_rc, %rc, %m;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 mov.b32 %tmp_ld, 0;\n\
+                 @!%p_ok bra L_W4_{idx};\n\
+                 mul.wide.u32 %g_off, %rc, %k8;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %pw, %g_off;\n\
+                 ld.global.b32 %tmp_ld, [%g_addr];\n\
+             L_W4_{idx}:\n\
+                 st.shared.b32 [%smW_ld+{sm_byte}], %tmp_ld;\n"
+        ));
+    }
+
+    // Load 32 cols x 8 int8 X words
+    for (idx, c_off) in [0u32, 16].iter().enumerate() {
+        let sm_byte = c_off * 9 * 4;
+        ptx.push_str(&format!(
+            "    shl.b32 %kidx, %kt8, 1;\n\
+                 add.u32 %kidx, %kidx, %ld_tx;\n\
+                 setp.lt.u32 %p_k, %kidx, %k4;\n\
+                 add.u32 %rc, %bn, %ld_ty;\n\
+                 add.u32 %rc, %rc, {c_off};\n\
+                 setp.lt.u32 %p_rc, %rc, %n;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 mov.b32 %tmp_ld, 0;\n\
+                 @!%p_ok bra L_X4_{idx};\n\
+                 mul.wide.u32 %g_off, %rc, %k4;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %px, %g_off;\n\
+                 ld.global.b32 %tmp_ld, [%g_addr];\n\
+             L_X4_{idx}:\n\
+                 st.shared.b32 [%smX_ld+{sm_byte}], %tmp_ld;\n"
+        ));
+    }
+
+    // Unpack int4 -> int8 in-register (zero-borrow `(p & 0x08080808)*31 | (p & 0x07070707)`) + 4x Tensor Core MMA!
+    // Note: if (tg & 1) == 1 we shift right by 4 first to select the high nibble!
+    ptx.push_str(
+        "    bar.sync 0;\n\
+             and.b32 %rc, %tg, 1;\n\
+             shl.b32 %rc, %rc, 2;\n", // %rc = 0 if tg even, 4 if tg odd!
+    );
+    let unpack_one = |ptx: &mut String, dst: &str, sm_off: u32| {
+        ptx.push_str(&format!(
+            "    ld.shared.b32 %p0, [%smW_frag+{sm_off}];\n\
+                 shr.u32 %p0, %p0, %rc;\n\
+                 and.b32 %u_s, %p0, 0x08080808;\n\
+                 and.b32 %u_v, %p0, 0x07070707;\n\
+                 mul.lo.u32 %u_s, %u_s, 31;\n\
+                 or.b32 {dst}, %u_s, %u_v;\n"
+        ));
+    };
+    // Stride = 5 words = 20 bytes/row -> +8 rows = 160B, +16 rows = 320B, +24 rows = 480B; +2 words = +8B!
+    unpack_one(&mut ptx, "%a0", 0);
+    unpack_one(&mut ptx, "%a1", 160);
+    unpack_one(&mut ptx, "%a2", 8);
+    unpack_one(&mut ptx, "%a3", 168);
+    unpack_one(&mut ptx, "%a4", 320);
+    unpack_one(&mut ptx, "%a5", 480);
+    unpack_one(&mut ptx, "%a6", 328);
+    unpack_one(&mut ptx, "%a7", 488);
+
+    ptx.push_str(
+        "    ld.shared.b32 %b0, [%smX_frag+0];\n\
+             ld.shared.b32 %b1, [%smX_frag+16];\n\
+             ld.shared.b32 %b2, [%smX_frag+288];\n\
+             ld.shared.b32 %b3, [%smX_frag+304];\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c00_0,%c00_1,%c00_2,%c00_3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c00_0,%c00_1,%c00_2,%c00_3};\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c01_0,%c01_1,%c01_2,%c01_3}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c01_0,%c01_1,%c01_2,%c01_3};\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c10_0,%c10_1,%c10_2,%c10_3}, {%a4,%a5,%a6,%a7}, {%b0,%b1}, {%c10_0,%c10_1,%c10_2,%c10_3};\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c11_0,%c11_1,%c11_2,%c11_3}, {%a4,%a5,%a6,%a7}, {%b2,%b3}, {%c11_0,%c11_1,%c11_2,%c11_3};\n\
+             bar.sync 0;\n\
+             add.u32 %kt8, %kt8, 4;\n\
+             bra L_KT;\n\n\
+         L_DONE:\n",
+    );
+
+    let quads = [
+        (0u32, 0u32, ["%c00_0", "%c00_1", "%c00_2", "%c00_3"]),
+        (0u32, 8u32, ["%c01_0", "%c01_1", "%c01_2", "%c01_3"]),
+        (16u32, 0u32, ["%c10_0", "%c10_1", "%c10_2", "%c10_3"]),
+        (16u32, 8u32, ["%c11_0", "%c11_1", "%c11_2", "%c11_3"]),
+    ];
+    let mut lbl = 0u32;
+    for (m_off, n_off, regs) in quads {
+        let entries = [
+            (m_off, n_off, regs[0], 0u32),
+            (m_off, n_off, regs[1], 1u32),
+            (m_off + 8, n_off, regs[2], 0u32),
+            (m_off + 8, n_off, regs[3], 1u32),
+        ];
+        for (ro, no, reg, col_add) in entries {
+            lbl += 1;
+            ptx.push_str(&format!(
+                "    add.u32 %out_r, %bm, %wm0;\n\
+                     add.u32 %out_r, %out_r, %gid;\n\
+                     add.u32 %out_r, %out_r, {ro};\n\
+                     shl.b32 %out_c, %tg, 1;\n\
+                     add.u32 %out_c, %out_c, %bn;\n\
+                     add.u32 %out_c, %out_c, %wn0;\n\
+                     add.u32 %out_c, %out_c, {};\n\
+                     setp.lt.u32 %p_r, %out_r, %m;\n\
+                     setp.lt.u32 %p_c, %out_c, %n;\n\
+                     and.pred %p_ok, %p_r, %p_c;\n\
+                     @!%p_ok bra L_ST4_{lbl};\n\
+                     cvt.s64.s32 %sum64, {reg};\n\
+                     mul.wide.u32 %g_off, %out_r, %n;\n\
+                     cvt.u64.u32 %tmp64, %out_c;\n\
+                     add.u64 %g_off, %g_off, %tmp64;\n\
+                     shl.b64 %g_off, %g_off, 3;\n\
+                     add.u64 %g_addr, %pout, %g_off;\n\
+                     st.global.s64 [%g_addr], %sum64;\n\
+                 L_ST4_{lbl}:\n",
+                no + col_add
+            ));
+        }
+    }
+    ptx.push_str("    ret;\n}\n");
+    ptx
+}

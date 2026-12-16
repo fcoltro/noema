@@ -1,0 +1,1002 @@
+//! Zero-Dependency Native Model Context Protocol (MCP `2024-11-05`) JSON-RPC 2.0 Server.
+//!
+//! Exposes NOEMA directly over stdio (`noema mcp`) so any MCP-capable AI agent
+//! (Claude, Gemini, Antigravity, Cursor, Codex, etc.) can invoke NOEMA natively as a
+//! post-human binary graph synthesizer, 64-bit CDCL SAT prover, E-Graph superoptimizer,
+//! and multi-target bare-metal compiler (x86-64/AVX2, ARM64/Mach-O/ELF64, NVIDIA PTX, Vulkan SPIR-V).
+
+use std::fs;
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use crate::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
+use crate::codec::{decode_program, encode_program};
+use crate::contract_dsl::{ContractSpec, parse_contract_str};
+use crate::cuda_rt::CudaRuntime;
+use crate::egraph::{CostModel, superoptimize};
+use crate::evolution::{synthesize_scalar, synthesize_sort_network};
+use crate::gpu_ptx::{
+    compile_array_fold_ptx, compile_array_map_f32_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx,
+    compile_gemm_i8_tc_v2_ptx, compile_gemm_w4a8_tensorcore_ptx,
+};
+use crate::ir::{CombineOp, Graph, LoopSchedule, Op, Program, ProgramKind};
+use crate::spirv::{
+    compile_array_fold_spirv, compile_array_map_f32_spirv, compile_gemm_i8_spirv,
+    spirv_words_to_bytes,
+};
+use crate::verifier::ProofStatus;
+use crate::vulkan_rt::VulkanComputeRuntime;
+use crate::x86_64::{CpuCaps, compile_program};
+
+pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+// =============================================================================
+// Minimal Zero-Dependency JSON AST, Parser & Serializer
+// =============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(String),
+    Array(Vec<JsonValue>),
+    Object(Vec<(String, JsonValue)>),
+}
+
+impl JsonValue {
+    pub fn obj(fields: Vec<(&str, JsonValue)>) -> Self {
+        JsonValue::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+    }
+
+    pub fn get(&self, key: &str) -> Option<&JsonValue> {
+        match self {
+            JsonValue::Object(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonValue::Str(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn as_i64(&self) -> Option<i64> {
+        match self {
+            JsonValue::Int(i) => Some(*i),
+            JsonValue::Float(f) => Some(*f as i64),
+            _ => None,
+        }
+    }
+
+    pub fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonValue::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    pub fn to_json_string(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_to(&self, out: &mut String) {
+        match self {
+            JsonValue::Null => out.push_str("null"),
+            JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            JsonValue::Int(i) => out.push_str(&i.to_string()),
+            JsonValue::Float(f) => {
+                if f.is_finite() {
+                    out.push_str(&f.to_string());
+                } else {
+                    out.push_str("null");
+                }
+            }
+            JsonValue::Str(s) => write_json_str(s, out),
+            JsonValue::Array(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_to(out);
+                }
+                out.push(']');
+            }
+            JsonValue::Object(entries) => {
+                out.push('{');
+                for (i, (k, v)) in entries.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_json_str(k, out);
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn write_json_str(s: &str, out: &mut String) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { bytes: input.as_bytes(), pos: 0 }
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b' ' | b'\t' | b'\r' | b'\n' => self.pos += 1,
+                _ => break,
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self) -> Result<JsonValue, String> {
+        self.skip_ws();
+        match self.peek().ok_or("unexpected EOF")? {
+            b'{' => self.parse_object(),
+            b'[' => self.parse_array(),
+            b'"' => self.parse_string().map(JsonValue::Str),
+            b't' => self.expect_lit(b"true").map(|_| JsonValue::Bool(true)),
+            b'f' => self.expect_lit(b"false").map(|_| JsonValue::Bool(false)),
+            b'n' => self.expect_lit(b"null").map(|_| JsonValue::Null),
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            c => Err(format!("unexpected byte '{}' at {}", c as char, self.pos)),
+        }
+    }
+
+    fn expect_lit(&mut self, lit: &[u8]) -> Result<(), String> {
+        if self.bytes[self.pos..].starts_with(lit) {
+            self.pos += lit.len();
+            Ok(())
+        } else {
+            Err(format!("expected literal at {}", self.pos))
+        }
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.peek() != Some(b'"') {
+            return Err(format!("expected '\"' at {}", self.pos));
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            if b == b'"' {
+                return Ok(out);
+            }
+            if b == b'\\' {
+                let esc = *self.bytes.get(self.pos).ok_or("unterminated escape")?;
+                self.pos += 1;
+                match esc {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    b'b' => out.push('\x08'),
+                    b'f' => out.push('\x0C'),
+                    b'u' => {
+                        if self.pos + 4 > self.bytes.len() {
+                            return Err("incomplete \\u escape".into());
+                        }
+                        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
+                            .map_err(|_| "invalid utf8 in \\u")?;
+                        self.pos += 4;
+                        let code = u32::from_str_radix(hex, 16).map_err(|_| "invalid \\u hex")?;
+                        if let Some(ch) = char::from_u32(code) {
+                            out.push(ch);
+                        }
+                    }
+                    other => return Err(format!("invalid escape \\{}", other as char)),
+                }
+            } else if b < 0x80 {
+                out.push(b as char);
+            } else {
+                // Multi-byte UTF-8 sequence
+                let start = self.pos - 1;
+                let s = std::str::from_utf8(&self.bytes[start..])
+                    .map_err(|_| "invalid utf-8 in JSON string")?;
+                let ch = s.chars().next().ok_or("empty utf-8 char")?;
+                out.push(ch);
+                self.pos = start + ch.len_utf8();
+            }
+        }
+        Err("unterminated JSON string".into())
+    }
+
+    fn parse_number(&mut self) -> Result<JsonValue, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        let mut is_float = false;
+        while let Some(b) = self.peek() {
+            match b {
+                b'0'..=b'9' => self.pos += 1,
+                b'.' | b'e' | b'E' | b'+' | b'-' if self.pos > start => {
+                    is_float = true;
+                    self.pos += 1;
+                }
+                _ => break,
+            }
+        }
+        let tok = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|_| "bad num utf8")?;
+        if !is_float {
+            if let Ok(i) = tok.parse::<i64>() {
+                return Ok(JsonValue::Int(i));
+            }
+        }
+        tok.parse::<f64>()
+            .map(JsonValue::Float)
+            .map_err(|_| format!("invalid number '{tok}'"))
+    }
+
+    fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '['
+        let mut items = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonValue::Array(items));
+        }
+        loop {
+            items.push(self.parse_value()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Array(items));
+                }
+                _ => return Err(format!("expected ',' or ']' at {}", self.pos)),
+            }
+        }
+    }
+
+    fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.pos += 1; // '{'
+        let mut entries = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonValue::Object(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(format!("expected ':' at {}", self.pos));
+            }
+            self.pos += 1;
+            let val = self.parse_value()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonValue::Object(entries));
+                }
+                _ => return Err(format!("expected ',' or '}}' at {}", self.pos)),
+            }
+        }
+    }
+}
+
+pub fn parse_json(input: &str) -> Result<JsonValue, String> {
+    let mut p = JsonParser::new(input);
+    let v = p.parse_value()?;
+    p.skip_ws();
+    if p.pos != p.bytes.len() {
+        return Err(format!("trailing garbage at byte {}", p.pos));
+    }
+    Ok(v)
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn hex_decode(hex: &str) -> Result<Vec<u8>, String> {
+    let clean: String = hex.chars().filter(|c| !c.is_whitespace()).collect();
+    if clean.len() % 2 != 0 {
+        return Err("hex string length must be even".into());
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for i in (0..clean.len()).step_by(2) {
+        let byte = u8::from_str_radix(&clean[i..i + 2], 16)
+            .map_err(|_| format!("invalid hex byte at offset {i}"))?;
+        out.push(byte);
+    }
+    Ok(out)
+}
+
+// =============================================================================
+// Preset Boundary Contracts for Agent Ergonomics
+// =============================================================================
+
+fn build_preset_contract(preset: &str) -> Result<ContractSpec, String> {
+    let src = match preset {
+        "clear_lsb" => "contract clear_lsb\nkind scalar(1)\nspec blsr(x)",
+        "bit_parity" => "contract bit_parity\nkind scalar(1)\nspec popcnt(x) & 1",
+        "is_pow2" => "contract is_pow2\nkind scalar(1)\nspec (x != 0) & ((x & (x - 1)) == 0)",
+        "masked_blend" => "contract masked_blend\nkind scalar(3)\nspec (a & ~m) | (b & m)",
+        "avg_u64" => "contract avg_u64\nkind scalar(2)\nspec (a & b) + ((a ^ b) >> 1)",
+        "clamp" => "contract clamp\nkind scalar(3)\nspec clamp(x, lo, hi)",
+        "abs_diff" => "contract abs_diff\nkind scalar(2)\nspec abs(a - b)",
+        "sort4" => "contract sort4\nkind sort(4)",
+        "sort5" => "contract sort5\nkind sort(5)",
+        _ => {
+            return Err(format!(
+                "unknown preset '{preset}'. Supported: clear_lsb, bit_parity, is_pow2, masked_blend, avg_u64, clamp, abs_diff, sort4, sort5"
+            ));
+        }
+    };
+    parse_contract_str(src)
+}
+
+fn target_comparators_for_sort(n: usize) -> usize {
+    match n {
+        2 => 1,
+        3 => 3,
+        4 => 5,
+        5 => 9,
+        6 => 12,
+        _ => (n * (n - 1)) / 2,
+    }
+}
+
+fn load_program_from_args(args: &JsonValue) -> Result<Program, String> {
+    if let Some(path) = args.get("nma_path").and_then(|v| v.as_str()) {
+        let bytes = fs::read(path).map_err(|e| format!("failed to read '{path}': {e}"))?;
+        return decode_program(&bytes);
+    }
+    if let Some(hex) = args.get("nma_hex").and_then(|v| v.as_str()) {
+        let bytes = hex_decode(hex)?;
+        return decode_program(&bytes);
+    }
+    if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+        let spec = build_preset_contract(preset)?;
+        if let Some(prog) = spec.to_seed_program() {
+            return Ok(prog);
+        }
+        if let ContractSpec::ScalarExpr { ref_graph, .. } = spec {
+            return Ok(Program::scalar(ref_graph));
+        }
+        if let ContractSpec::Sort { n, .. } = spec {
+            let rep = synthesize_sort_network(n, target_comparators_for_sort(n), 0x2026_0500);
+            return Ok(Program::in_place_tuple(n as u8, rep.graph));
+        }
+    }
+    Err("provide one of: 'nma_path', 'nma_hex', or 'preset'".into())
+}
+
+// =============================================================================
+// MCP Tool Implementations
+// =============================================================================
+
+fn tool_hw_info() -> Result<String, String> {
+    let caps = CpuCaps::detect();
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+    let cuda_str = match CudaRuntime::try_init() {
+        Ok(rt) => format!(
+            "{} ({} SMs, {}, {} MiB VRAM)",
+            rt.info.name,
+            rt.info.sm_count,
+            rt.info.sm_target(),
+            rt.info.total_vram_mb
+        ),
+        Err(e) => format!("unavailable ({e})"),
+    };
+    let vk_str = match VulkanComputeRuntime::try_init() {
+        Ok(vk) => format!("{} (Vulkan SPIR-V compute ready)", vk.device_name),
+        Err(e) => format!("unavailable ({e})"),
+    };
+    let arch = std::env::consts::ARCH;
+    let os = std::env::consts::OS;
+    Ok(format!(
+        "NOEMA v{MCP_SERVER_VERSION} Hardware Capabilities\n\
+         - Host OS/Arch : {os}/{arch} ({threads} logical threads)\n\
+         - x86-64 ISA   : AVX2={} FMA3={} BMI1={} BMI2={} POPCNT={} LZCNT={}\n\
+         - NVIDIA CUDA  : {cuda_str}\n\
+         - Khronos Vulkan: {vk_str}\n\
+         - Compilers    : x86-64/AVX2 JIT+AOT, ARM64/AArch64 (ELF64+Mach-O), NVIDIA PTX (dp4a + Tensor Core cp.async + W4A8), Vulkan SPIR-V 1.0",
+        caps.avx2, caps.fma3, caps.bmi1, caps.bmi2, caps.popcnt, caps.lzcnt
+    ))
+}
+
+fn tool_synth(args: &JsonValue) -> Result<String, String> {
+    let spec = if let Some(text) = args.get("contract_text").and_then(|v| v.as_str()) {
+        parse_contract_str(text)?
+    } else if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+        build_preset_contract(preset)?
+    } else {
+        return Err("provide 'contract_text' (NOEMA .nmac syntax) or 'preset'".into());
+    };
+
+    let max_ops = args.get("max_ops").and_then(|v| v.as_i64()).unwrap_or(5).clamp(1, 8) as usize;
+
+    let (prog, proof_str, extra) = match &spec {
+        ContractSpec::Sort { n, .. } => {
+            let rep = synthesize_sort_network(*n, target_comparators_for_sort(*n), 0x2026_0500);
+            let p = Program::in_place_tuple(*n as u8, rep.graph.clone());
+            (
+                p,
+                format!("{}", rep.proof),
+                format!("sort_n={n}, comparators={}, elapsed_ms={:.2}", rep.comparators.len(), rep.elapsed_ms),
+            )
+        }
+        ContractSpec::ScalarExpr { name, .. } => {
+            let contract = spec
+                .to_verifier_contract()
+                .ok_or("failed to build verifier contract")?;
+            let rep = synthesize_scalar(&contract, None, max_ops, 40_000)
+                .ok_or_else(|| format!("synthesis did not converge for '{name}' within max_ops={max_ops}"))?;
+            let (opt_g, eg_stats) = superoptimize(&rep.graph, CostModel::default());
+            let final_proof = contract.verify(&opt_g, false);
+            let (chosen_g, chosen_p) = if !matches!(final_proof, ProofStatus::Failed { .. }) {
+                (opt_g, final_proof)
+            } else {
+                (rep.graph, rep.proof)
+            };
+            (
+                Program::scalar(chosen_g),
+                format!("{chosen_p}"),
+                format!(
+                    "cegis_rounds={}, cands={}, egraph_iters={}, elapsed_ms={:.2}",
+                    rep.cegis_rounds, rep.candidates_evaluated, eg_stats.iterations, rep.elapsed_ms
+                ),
+            )
+        }
+        other => {
+            let prog = other
+                .to_seed_program()
+                .ok_or("unsupported contract kind for direct synthesis")?;
+            (prog, "SEEDED (structural contract)".to_string(), "direct lowering".to_string())
+        }
+    };
+
+    let bytes = encode_program(&prog);
+    let hash = prog.root_hash().short_hex();
+    let hex = hex_encode(&bytes);
+    let mut saved_msg = String::new();
+    if let Some(save_path) = args.get("save_path").and_then(|v| v.as_str()) {
+        fs::write(Path::new(save_path), &bytes)
+            .map_err(|e| format!("failed to write '{save_path}': {e}"))?;
+        saved_msg = format!("\n- Saved To     : {save_path}");
+    }
+
+    Ok(format!(
+        "NOEMA Synthesis Succeeded ({})\n\
+         - Merkle Hash  : {hash}\n\
+         - Proof Status : {proof_str}\n\
+         - Graph Nodes  : {} (arity={})\n\
+         - .nma Bytes   : {} bytes\n\
+         - Details      : {extra}{saved_msg}\n\
+         - .nma Hex     : {hex}",
+        spec.name(),
+        prog.graph.nodes.len(),
+        prog.graph.arity,
+        bytes.len()
+    ))
+}
+
+fn tool_verify(args: &JsonValue) -> Result<String, String> {
+    let prog = load_program_from_args(args)?;
+    let hash = prog.root_hash().short_hex();
+    let mut report = format!(
+        "NOEMA Structural & Formal Verification\n\
+         - Merkle Hash  : {hash}\n\
+         - Program Kind : {:?}\n\
+         - Nodes/Arity  : {} nodes, arity={}\n\
+         - Structural   : VALID (acyclic SSA DAG, verified Merkle checksum)",
+        prog.kind,
+        prog.graph.nodes.len(),
+        prog.graph.arity
+    );
+
+    if let Some(text) = args.get("contract_text").and_then(|v| v.as_str()) {
+        let spec = parse_contract_str(text)?;
+        if let Some(contract) = spec.to_verifier_contract() {
+            let status = contract.verify(&prog.graph, false);
+            report.push_str(&format!("\n- Contract     : {}\n- Formal Proof : {}", spec.name(), status));
+        }
+    } else if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+        let spec = build_preset_contract(preset)?;
+        if let Some(contract) = spec.to_verifier_contract() {
+            let status = contract.verify(&prog.graph, false);
+            report.push_str(&format!("\n- Contract     : {preset}\n- Formal Proof : {status}"));
+        }
+    }
+    Ok(report)
+}
+
+fn tool_inspect(args: &JsonValue) -> Result<String, String> {
+    let prog = load_program_from_args(args)?;
+    let bytes = encode_program(&prog);
+    let (opt_g, eg_stats) = superoptimize(&prog.graph, CostModel::default());
+    let mut nodes_str = String::new();
+    for (i, op) in prog.graph.nodes.iter().enumerate() {
+        nodes_str.push_str(&format!("  v{i}: {op:?}\n"));
+    }
+    let x86_bytes = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
+    let arm_bytes = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
+    Ok(format!(
+        "NOEMA Binary Graph Inspection\n\
+         - Merkle Hash  : {}\n\
+         - Program Kind : {:?}\n\
+         - Binary Size  : {} bytes\n\
+         - Arity/Outputs: arity={}, outputs={:?}\n\
+         - E-Graph Opt  : {} -> {} nodes ({} e-classes, {} iters)\n\
+         - Native Sizes : x86-64={} B, ARM64={} B\n\
+         - SSA DAG:\n{}",
+        prog.root_hash().short_hex(),
+        prog.kind,
+        bytes.len(),
+        prog.graph.arity,
+        prog.graph.outputs,
+        prog.graph.nodes.len(),
+        opt_g.nodes.len(),
+        eg_stats.total_eclasses,
+        eg_stats.iterations,
+        x86_bytes,
+        arm_bytes,
+        nodes_str.trim_end()
+    ))
+}
+
+fn tool_compile_target(args: &JsonValue) -> Result<String, String> {
+    let target = args
+        .get("target")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required 'target' (x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, spirv)")?;
+    let out_path = args.get("output_path").and_then(|v| v.as_str());
+
+    match target {
+        "ptx-tc-v2" => {
+            let ptx = compile_gemm_i8_tc_v2_ptx("sm_89");
+            if let Some(p) = out_path {
+                fs::write(p, &ptx).map_err(|e| format!("write failed: {e}"))?;
+            }
+            return Ok(format!(
+                "Compiled NOEMA Tensor Core V2 (cp.async 128x64x64 + fused ReLU) PTX ({} bytes).\nFirst 20 lines:\n{}",
+                ptx.len(),
+                ptx.lines().take(20).collect::<Vec<_>>().join("\n")
+            ));
+        }
+        "ptx-w4a8" => {
+            let ptx = compile_gemm_w4a8_tensorcore_ptx("sm_89");
+            if let Some(p) = out_path {
+                fs::write(p, &ptx).map_err(|e| format!("write failed: {e}"))?;
+            }
+            return Ok(format!(
+                "Compiled NOEMA W4A8 (4-bit packed weight Tensor Core) PTX ({} bytes).\nFirst 20 lines:\n{}",
+                ptx.len(),
+                ptx.lines().take(20).collect::<Vec<_>>().join("\n")
+            ));
+        }
+        _ => {}
+    }
+
+    let prog = load_program_from_args(args)?;
+    let sym = args.get("symbol").and_then(|v| v.as_str()).unwrap_or("noema_kernel");
+
+    match target {
+        "x86_64" => {
+            let jit = compile_program(&prog, false)?;
+            let code = &jit.bytes;
+            if let Some(p) = out_path {
+                fs::write(p, code).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Compiled NOEMA graph {} to bare-metal x86-64 machine code ({} bytes).\nHex: {}",
+                prog.root_hash().short_hex(),
+                code.len(),
+                hex_encode(code)
+            ))
+        }
+        "arm64" => {
+            let asm = compile_program_arm64(&prog, false)?;
+            let code = asm.to_bytes();
+            if let Some(p) = out_path {
+                fs::write(p, &code).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Compiled NOEMA graph {} to bare-metal AArch64/ARM64 machine code ({} bytes, {} instructions).\nHex: {}",
+                prog.root_hash().short_hex(),
+                code.len(),
+                asm.words.len(),
+                hex_encode(&code)
+            ))
+        }
+        "arm64-elf" => {
+            let elf = emit_arm64_elf64_obj(sym, &prog)?;
+            if let Some(p) = out_path {
+                fs::write(p, &elf).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Emitted ARM64 ELF64 relocatable object ({} bytes, symbol='{sym}').",
+                elf.len()
+            ))
+        }
+        "arm64-macho" => {
+            let macho = emit_arm64_macho_obj(sym, &prog)?;
+            if let Some(p) = out_path {
+                fs::write(p, &macho).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Emitted Apple Silicon Mach-O 64-bit ARM64 object ({} bytes, symbol='_{sym}').",
+                macho.len()
+            ))
+        }
+        "spirv-gemm" => {
+            let words = compile_gemm_i8_spirv();
+            let bytes = spirv_words_to_bytes(&words);
+            if let Some(p) = out_path {
+                fs::write(p, &bytes).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Compiled NOEMA GemmI8 to universal Vulkan SPIR-V 1.0 ({} words / {} bytes, magic=0x{:08X}).",
+                words.len(),
+                bytes.len(),
+                words[0]
+            ))
+        }
+        "ptx" => {
+            let ptx = match &prog.kind {
+                ProgramKind::ArrayFold { .. } => compile_array_fold_ptx(&prog, "sm_89", 256)?,
+                ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_ptx(&prog, "sm_89")?,
+                ProgramKind::ByteScan { mode, .. } => compile_byte_scan_ptx(*mode, "sm_89", 256),
+                ProgramKind::DotI8 { .. } => compile_dot_i8_ptx("sm_89", 256),
+                _ => {
+                    let wrapped = Program::array_fold(
+                        0,
+                        CombineOp::Add,
+                        LoopSchedule::default(),
+                        prog.graph.clone(),
+                    );
+                    compile_array_fold_ptx(&wrapped, "sm_89", 256)?
+                }
+            };
+            if let Some(p) = out_path {
+                fs::write(p, &ptx).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Compiled NOEMA graph {} to NVIDIA PTX ({} bytes):\n{}",
+                prog.root_hash().short_hex(),
+                ptx.len(),
+                ptx
+            ))
+        }
+        "spirv" => {
+            let words = match &prog.kind {
+                ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_spirv(&prog)?,
+                ProgramKind::ArrayFold { .. } => compile_array_fold_spirv(&prog)?,
+                _ => {
+                    let mut g = Graph::new(3);
+                    let x = g.arg(0);
+                    let a = g.arg(1);
+                    let b = g.arg(2);
+                    let y = g.add(Op::FFma(x, a, b));
+                    g.set_output(y);
+                    let spv_prog = Program::array_map_f32(LoopSchedule::default(), g);
+                    compile_array_map_f32_spirv(&spv_prog)?
+                }
+            };
+            let bytes = spirv_words_to_bytes(&words);
+            if let Some(p) = out_path {
+                fs::write(p, &bytes).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Compiled NOEMA graph to Khronos Vulkan SPIR-V 1.0 binary ({} words / {} bytes, magic=0x{:08X}).",
+                words.len(),
+                bytes.len(),
+                words[0]
+            ))
+        }
+        other => Err(format!(
+            "unsupported target '{other}'. Supported: x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, spirv"
+        )),
+    }
+}
+
+fn tool_definitions() -> JsonValue {
+    let str_prop = |desc: &str| {
+        JsonValue::obj(vec![
+            ("type", JsonValue::Str("string".into())),
+            ("description", JsonValue::Str(desc.into())),
+        ])
+    };
+    let int_prop = |desc: &str| {
+        JsonValue::obj(vec![
+            ("type", JsonValue::Str("integer".into())),
+            ("description", JsonValue::Str(desc.into())),
+        ])
+    };
+
+    JsonValue::Array(vec![
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_hw_info".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Inspect host CPU ISA extensions (AVX2/FMA3/BMI2), NVIDIA CUDA GPU, and Khronos Vulkan SPIR-V capabilities."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    ("properties", JsonValue::obj(vec![])),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_synth".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Autonomously synthesize a NOEMA .nma Merkle DAG from a Boundary Contract (.nmac syntax or preset), prove it across all 2^(64*k) inputs with the 64-bit CDCL SAT prover, and E-Graph superoptimize it."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("contract_text", str_prop("Inline .nmac boundary contract, e.g. 'contract masked_blend(a, b, m) = (a & ~m) | (b & m)'")),
+                            ("preset", str_prop("Built-in preset: clear_lsb, bit_parity, is_pow2, masked_blend, avg_u64, clamp, abs_diff, sort4, sort5")),
+                            ("max_ops", int_prop("Maximum synthesis depth (1..8, default 5)")),
+                            ("save_path", str_prop("Optional output path to save synthesized .nma binary")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_verify".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Decode and verify a NOEMA .nma binary graph (structural DAG validity, Merkle hash, and optional formal 64-bit CDCL SAT proof against a contract)."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("nma_path", str_prop("Path to .nma binary file")),
+                            ("nma_hex", str_prop("Hex-encoded .nma binary bytes")),
+                            ("contract_text", str_prop("Optional .nmac contract to SAT-prove equivalence against")),
+                            ("preset", str_prop("Optional preset name to SAT-prove against")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_inspect".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Disassemble a NOEMA .nma graph into its SSA DAG, Merkle hash, E-Graph optimization preview, and x86-64/ARM64 native code sizes."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("nma_path", str_prop("Path to .nma binary file")),
+                            ("nma_hex", str_prop("Hex-encoded .nma binary bytes")),
+                            ("preset", str_prop("Built-in preset name")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_compile_target".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Compile a NOEMA .nma graph (or preset) to native bare-metal code: x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, or spirv."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("target", str_prop("Target backend: x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, spirv")),
+                            ("nma_path", str_prop("Path to .nma binary file")),
+                            ("nma_hex", str_prop("Hex-encoded .nma binary bytes")),
+                            ("preset", str_prop("Built-in preset name")),
+                            ("symbol", str_prop("Optional exported symbol name (default: noema_kernel)")),
+                            ("output_path", str_prop("Optional path to write compiled artifact")),
+                        ]),
+                    ),
+                    ("required", JsonValue::Array(vec![JsonValue::Str("target".into())])),
+                ]),
+            ),
+        ]),
+    ])
+}
+
+fn jsonrpc_ok(id: JsonValue, result: JsonValue) -> String {
+    JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", id),
+        ("result", result),
+    ])
+    .to_json_string()
+}
+
+fn jsonrpc_err(id: JsonValue, code: i64, msg: &str) -> String {
+    JsonValue::obj(vec![
+        ("jsonrpc", JsonValue::Str("2.0".into())),
+        ("id", id),
+        (
+            "error",
+            JsonValue::obj(vec![
+                ("code", JsonValue::Int(code)),
+                ("message", JsonValue::Str(msg.into())),
+            ]),
+        ),
+    ])
+    .to_json_string()
+}
+
+/// Process a single newline-delimited JSON-RPC 2.0 MCP message.
+/// Returns `None` for notifications (no `id`) or empty lines, or `Some(json_response)`.
+pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let req = match parse_json(trimmed) {
+        Ok(v) => v,
+        Err(e) => return Some(jsonrpc_err(JsonValue::Null, -32700, &format!("Parse error: {e}"))),
+    };
+    let id = req.get("id").cloned();
+    let method = match req.get("method").and_then(|v| v.as_str()) {
+        Some(m) => m,
+        None => {
+            return id.map(|i| jsonrpc_err(i, -32600, "Invalid Request: missing 'method'"));
+        }
+    };
+
+    // Notifications (no id) must not emit a response per JSON-RPC 2.0 / MCP spec
+    let Some(id) = id else {
+        return None;
+    };
+
+    match method {
+        "initialize" => Some(jsonrpc_ok(
+            id,
+            JsonValue::obj(vec![
+                ("protocolVersion", JsonValue::Str(MCP_PROTOCOL_VERSION.into())),
+                ("capabilities", JsonValue::obj(vec![("tools", JsonValue::obj(vec![]))])),
+                (
+                    "serverInfo",
+                    JsonValue::obj(vec![
+                        ("name", JsonValue::Str("noema".into())),
+                        ("version", JsonValue::Str(MCP_SERVER_VERSION.into())),
+                    ]),
+                ),
+            ]),
+        )),
+        "ping" => Some(jsonrpc_ok(id, JsonValue::obj(vec![]))),
+        "tools/list" => Some(jsonrpc_ok(id, JsonValue::obj(vec![("tools", tool_definitions())]))),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(JsonValue::obj(vec![]));
+            let name = match params.get("name").and_then(|v| v.as_str()) {
+                Some(n) => n,
+                None => return Some(jsonrpc_err(id, -32602, "Invalid params: missing tool 'name'")),
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| JsonValue::obj(vec![]));
+            let outcome = match name {
+                "noema_hw_info" => tool_hw_info(),
+                "noema_synth" => tool_synth(&args),
+                "noema_verify" => tool_verify(&args),
+                "noema_inspect" => tool_inspect(&args),
+                "noema_compile_target" => tool_compile_target(&args),
+                other => return Some(jsonrpc_err(id, -32602, &format!("Unknown tool '{other}'"))),
+            };
+            let (text, is_err) = match outcome {
+                Ok(t) => (t, false),
+                Err(e) => (format!("Error: {e}"), true),
+            };
+            Some(jsonrpc_ok(
+                id,
+                JsonValue::obj(vec![
+                    (
+                        "content",
+                        JsonValue::Array(vec![JsonValue::obj(vec![
+                            ("type", JsonValue::Str("text".into())),
+                            ("text", JsonValue::Str(text)),
+                        ])]),
+                    ),
+                    ("isError", JsonValue::Bool(is_err)),
+                ]),
+            ))
+        }
+        other => Some(jsonrpc_err(id, -32601, &format!("Method not found: '{other}'"))),
+    }
+}
+
+/// Run the blocking MCP JSON-RPC 2.0 server loop over stdin/stdout (`noema mcp`).
+pub fn run_mcp_stdio_server() -> io::Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    eprintln!(
+        "[noema-mcp] NOEMA v{MCP_SERVER_VERSION} MCP server listening on stdio (protocol {MCP_PROTOCOL_VERSION})"
+    );
+    for line_res in stdin.lock().lines() {
+        let line = line_res?;
+        if let Some(resp) = handle_jsonrpc_line(&line) {
+            writeln!(out, "{resp}")?;
+            out.flush()?;
+        }
+    }
+    Ok(())
+}

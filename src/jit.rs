@@ -63,6 +63,8 @@ mod platform {
     const MAP_ANONYMOUS: i32 = 0x20;
     #[cfg(not(target_os = "linux"))]
     const MAP_ANONYMOUS: i32 = 0x1000;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    const MAP_JIT: i32 = 0x0800;
 
     unsafe extern "C" {
         fn mmap(
@@ -73,34 +75,67 @@ mod platform {
             fd: i32,
             offset: isize,
         ) -> *mut u8;
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
         fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
         fn munmap(addr: *mut u8, len: usize) -> i32;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        fn pthread_jit_write_protect_np(enabled: i32);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        fn sys_icache_invalidate(start: *mut u8, len: usize);
     }
 
     pub unsafe fn alloc_exec(code: &[u8]) -> Result<(*mut u8, usize), String> {
-        let page_size = 4096usize;
-        let alloc_size = (code.len() + page_size - 1) & !(page_size - 1);
-        let p = unsafe {
-            mmap(
-                ptr::null_mut(),
-                alloc_size,
-                PROT_READ | PROT_WRITE,
-                MAP_PRIVATE | MAP_ANONYMOUS,
-                -1,
-                0,
-            )
-        };
-        if p.is_null() || (p as isize) == -1 {
-            return Err("mmap failed".into());
-        }
-        unsafe {
-            ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
-            if mprotect(p, alloc_size, PROT_READ | PROT_EXEC) != 0 {
-                munmap(p, alloc_size);
-                return Err("mprotect(PROT_READ | PROT_EXEC) failed".into());
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let page_size = 16384usize;
+            let alloc_size = (code.len() + page_size - 1) & !(page_size - 1);
+            let p = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    alloc_size,
+                    PROT_READ | PROT_WRITE | PROT_EXEC,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_JIT,
+                    -1,
+                    0,
+                )
+            };
+            if p.is_null() || (p as isize) == -1 {
+                return Err("mmap(MAP_JIT) failed on Apple Silicon".into());
             }
+            unsafe {
+                pthread_jit_write_protect_np(0);
+                ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(p, code.len());
+            }
+            return Ok((p, alloc_size));
         }
-        Ok((p, alloc_size))
+        #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+        {
+            let page_size = 4096usize;
+            let alloc_size = (code.len() + page_size - 1) & !(page_size - 1);
+            let p = unsafe {
+                mmap(
+                    ptr::null_mut(),
+                    alloc_size,
+                    PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if p.is_null() || (p as isize) == -1 {
+                return Err("mmap failed".into());
+            }
+            unsafe {
+                ptr::copy_nonoverlapping(code.as_ptr(), p, code.len());
+                if mprotect(p, alloc_size, PROT_READ | PROT_EXEC) != 0 {
+                    munmap(p, alloc_size);
+                    return Err("mprotect(PROT_READ | PROT_EXEC) failed".into());
+                }
+            }
+            Ok((p, alloc_size))
+        }
     }
 
     pub unsafe fn free_exec(p: *mut u8, alloc_size: usize) {

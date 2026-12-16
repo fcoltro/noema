@@ -149,6 +149,14 @@ impl Engine {
     fn get_or_compile_jit(&mut self, prog: &Program) -> Result<&JitCode, String> {
         let h = prog.root_hash();
         if !self.jit_cache.contains_key(&h) {
+            #[cfg(target_arch = "x86_64")]
+            let jit = compile_program(prog, false)?;
+            #[cfg(target_arch = "aarch64")]
+            let jit = {
+                let asm = crate::arm64::compile_program_arm64(prog, false)?;
+                JitCode::from_bytes(asm.to_bytes(), asm.notes)?
+            };
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
             let jit = compile_program(prog, false)?;
             self.jit_cache.insert(h, jit);
         }

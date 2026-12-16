@@ -88,7 +88,13 @@ def compile_contract(
     out_base = work / f"lib_{name}"
 
     is_win = platform.system() == "Windows"
-    shared_path = work / (f"lib_{name}.dll" if is_win else f"lib_{name}.so")
+    is_mac_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    if is_win:
+        shared_path = work / f"lib_{name}.dll"
+    elif is_mac_arm64:
+        shared_path = work / f"lib_{name}.dylib"
+    else:
+        shared_path = work / f"lib_{name}.so"
 
     if not shared_path.exists():
         nmac_path.write_text(contract_src, encoding="utf-8")
@@ -98,18 +104,31 @@ def compile_contract(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        subprocess.run(
-            [str(bin_path), "build", str(nma_path), "--out", str(out_base)],
-            check=True,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
-        if not is_win:
+        if is_mac_arm64:
             obj_path = work / f"lib_{name}.o"
+            subprocess.run(
+                [str(bin_path), "arm64", str(nma_path), "--macho", "-o", str(obj_path)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
             subprocess.run(
                 ["cc", "-shared", "-o", str(shared_path), str(obj_path)],
                 check=True,
             )
+        else:
+            subprocess.run(
+                [str(bin_path), "build", str(nma_path), "--out", str(out_base)],
+                check=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+            )
+            if not is_win:
+                obj_path = work / f"lib_{name}.o"
+                subprocess.run(
+                    ["cc", "-shared", "-o", str(shared_path), str(obj_path)],
+                    check=True,
+                )
 
     lib = ctypes.CDLL(str(shared_path))
     sym = getattr(lib, f"noema_{name}")
