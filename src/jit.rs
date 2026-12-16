@@ -184,6 +184,16 @@ impl JitCode {
         unsafe { std::mem::transmute(self.ptr) }
     }
 
+    #[inline]
+    pub fn as_map_f32_fn(&self) -> extern "C" fn(*const f32, *mut f32, usize, f32) {
+        unsafe { std::mem::transmute(self.ptr) }
+    }
+
+    #[inline]
+    pub fn as_array_filter_fn(&self) -> extern "C" fn(*const i64, *mut i64, usize, i64) -> usize {
+        unsafe { std::mem::transmute(self.ptr) }
+    }
+
     pub fn hex_dump(&self) -> String {
         self.bytes
             .iter()

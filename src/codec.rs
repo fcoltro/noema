@@ -1,4 +1,7 @@
-use crate::ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, NodeId, Op, Program, ProgramKind};
+use crate::ir::{
+    ByteScanKind, CombineOp, Graph, LoopSchedule, MAX_ARITY, MAX_NODES, MAX_OUTPUTS, NodeId, Op,
+    Program, ProgramKind,
+};
 
 /// Magic bytes for NOEMA binary graph files (`.nma`).
 pub const MAGIC: [u8; 4] = *b"NMA\0";
@@ -117,6 +120,30 @@ pub fn encode_graph(g: &Graph, out: &mut Vec<u8>) {
                 write_rel(out, *a);
                 write_rel(out, *b);
             }
+            Op::FConst(bits) => {
+                out.push(op.tag());
+                out.extend_from_slice(&bits.to_le_bytes());
+            }
+            Op::FNeg(a) | Op::FAbs(a) | Op::FSqrt(a) => {
+                out.push(op.tag());
+                write_rel(out, *a);
+            }
+            Op::FAdd(a, b)
+            | Op::FSub(a, b)
+            | Op::FMul(a, b)
+            | Op::FDiv(a, b)
+            | Op::FMin(a, b)
+            | Op::FMax(a, b) => {
+                out.push(op.tag());
+                write_rel(out, *a);
+                write_rel(out, *b);
+            }
+            Op::FFma(a, b, c) => {
+                out.push(op.tag());
+                write_rel(out, *a);
+                write_rel(out, *b);
+                write_rel(out, *c);
+            }
             Op::Macro { id, args } => {
                 // First 126 learned macros pack directly into a single opcode byte 0x80..0xFD!
                 if *id < 126 {
@@ -140,33 +167,37 @@ pub fn encode_graph(g: &Graph, out: &mut Vec<u8>) {
 }
 
 pub fn decode_graph(data: &[u8], pos: &mut usize) -> Result<Graph, String> {
-    if *pos >= data.len() {
-        return Err("EOF reading graph arity".into());
-    }
-    let arity = data[*pos];
+    let arity = *data.get(*pos).ok_or("EOF reading graph arity")?;
     *pos += 1;
-    let count = read_uleb128(data, pos)? as usize;
+    if arity > MAX_ARITY {
+        return Err(format!("graph arity {} exceeds MAX_ARITY ({})", arity, MAX_ARITY));
+    }
+    let count_u64 = read_uleb128(data, pos)?;
+    if count_u64 > MAX_NODES as u64 {
+        return Err(format!("graph node count {} exceeds MAX_NODES ({})", count_u64, MAX_NODES));
+    }
+    let count = count_u64 as usize;
     let mut g = Graph::new(arity);
 
     for i in 0..count {
-        if *pos >= data.len() {
-            return Err("EOF reading opcode".into());
-        }
-        let tag = data[*pos];
+        let tag = *data.get(*pos).ok_or("EOF reading opcode")?;
         *pos += 1;
         let cur = i as u32;
         let read_rel = |d: &[u8], p: &mut usize| -> Result<NodeId, String> {
-            let delta = read_uleb128(d, p)? as u32;
-            if delta == 0 || delta > cur {
+            let delta = read_uleb128(d, p)?;
+            if delta == 0 || delta > cur as u64 {
                 return Err(format!("invalid De Bruijn delta {} at node {}", delta, cur));
             }
-            Ok(cur - delta)
+            Ok(cur - (delta as u32))
         };
 
         let op = match tag {
             0x01 => {
-                let a = data[*pos];
+                let a = *data.get(*pos).ok_or("EOF reading Arg index")?;
                 *pos += 1;
+                if a >= arity {
+                    return Err(format!("Arg({a}) out of bounds for graph arity {arity}"));
+                }
                 Op::Arg(a)
             }
             0x02 => Op::Const(read_sleb128(data, pos)?),
@@ -210,10 +241,31 @@ pub fn decode_graph(data: &[u8], pos: &mut usize) -> Result<Graph, String> {
                 read_rel(data, pos)?,
                 read_rel(data, pos)?,
             ),
+            0x40 => {
+                if *pos + 4 > data.len() {
+                    return Err("EOF reading FConst bits".into());
+                }
+                let bits = u32::from_le_bytes([data[*pos], data[*pos + 1], data[*pos + 2], data[*pos + 3]]);
+                *pos += 4;
+                Op::FConst(bits)
+            }
+            0x41 => Op::FNeg(read_rel(data, pos)?),
+            0x42 => Op::FAbs(read_rel(data, pos)?),
+            0x43 => Op::FSqrt(read_rel(data, pos)?),
+            0x44 => Op::FAdd(read_rel(data, pos)?, read_rel(data, pos)?),
+            0x45 => Op::FSub(read_rel(data, pos)?, read_rel(data, pos)?),
+            0x46 => Op::FMul(read_rel(data, pos)?, read_rel(data, pos)?),
+            0x47 => Op::FDiv(read_rel(data, pos)?, read_rel(data, pos)?),
+            0x48 => Op::FMin(read_rel(data, pos)?, read_rel(data, pos)?),
+            0x49 => Op::FMax(read_rel(data, pos)?, read_rel(data, pos)?),
+            0x4A => Op::FFma(read_rel(data, pos)?, read_rel(data, pos)?, read_rel(data, pos)?),
             0x80..=0xFD => {
                 let id = (tag - 0x80) as u16;
-                let argc = data[*pos] as usize;
+                let argc = *data.get(*pos).ok_or("EOF reading Macro argc")? as usize;
                 *pos += 1;
+                if argc > MAX_ARITY as usize {
+                    return Err(format!("Macro argc {} exceeds MAX_ARITY", argc));
+                }
                 let mut args = Vec::with_capacity(argc);
                 for _ in 0..argc {
                     args.push(read_rel(data, pos)?);
@@ -221,9 +273,16 @@ pub fn decode_graph(data: &[u8], pos: &mut usize) -> Result<Graph, String> {
                 Op::Macro { id, args }
             }
             0xFE => {
-                let id = read_uleb128(data, pos)? as u16;
-                let argc = data[*pos] as usize;
+                let id_u64 = read_uleb128(data, pos)?;
+                if id_u64 > u16::MAX as u64 {
+                    return Err("Macro id overflow".into());
+                }
+                let id = id_u64 as u16;
+                let argc = *data.get(*pos).ok_or("EOF reading extended Macro argc")? as usize;
                 *pos += 1;
+                if argc > MAX_ARITY as usize {
+                    return Err(format!("extended Macro argc {} exceeds MAX_ARITY", argc));
+                }
                 let mut args = Vec::with_capacity(argc);
                 for _ in 0..argc {
                     args.push(read_rel(data, pos)?);
@@ -238,17 +297,22 @@ pub fn decode_graph(data: &[u8], pos: &mut usize) -> Result<Graph, String> {
         }
     }
 
-    let out_count = read_uleb128(data, pos)? as usize;
-    let total = g.nodes.len() as u32;
+    let out_count_u64 = read_uleb128(data, pos)?;
+    if out_count_u64 > MAX_OUTPUTS as u64 {
+        return Err(format!("output count {} exceeds MAX_OUTPUTS ({})", out_count_u64, MAX_OUTPUTS));
+    }
+    let out_count = out_count_u64 as usize;
+    let total = g.nodes.len() as u64;
     let mut outputs = Vec::with_capacity(out_count);
     for _ in 0..out_count {
-        let delta = read_uleb128(data, pos)? as u32;
-        if delta >= total {
+        let delta = read_uleb128(data, pos)?;
+        if total == 0 || delta >= total {
             return Err("invalid output index".into());
         }
-        outputs.push(total - 1 - delta);
+        outputs.push((total - 1 - delta) as u32);
     }
     g.outputs = outputs;
+    g.validate(true)?;
     Ok(g)
 }
 
@@ -315,6 +379,14 @@ pub fn encode_program(prog: &Program) -> Vec<u8> {
             out.push(0x06);
             encode_schedule(schedule, &mut out);
         }
+        ProgramKind::ArrayMapF32 { schedule } => {
+            out.push(0x07);
+            encode_schedule(schedule, &mut out);
+        }
+        ProgramKind::ArrayFilter { schedule } => {
+            out.push(0x08);
+            encode_schedule(schedule, &mut out);
+        }
     }
     let compacted = prog.graph.compact();
     encode_graph(&compacted, &mut out);
@@ -363,8 +435,21 @@ pub fn decode_program(data: &[u8]) -> Result<Program, String> {
             let schedule = decode_schedule(data, &mut pos)?;
             ProgramKind::DotI8 { schedule }
         }
+        0x07 => {
+            let schedule = decode_schedule(data, &mut pos)?;
+            ProgramKind::ArrayMapF32 { schedule }
+        }
+        0x08 => {
+            let schedule = decode_schedule(data, &mut pos)?;
+            ProgramKind::ArrayFilter { schedule }
+        }
         other => return Err(format!("unknown program kind 0x{:02x}", other)),
     };
     let graph = decode_graph(data, &mut pos)?;
-    Ok(Program { kind, graph })
+    if pos != data.len() {
+        return Err(format!("trailing bytes in .nma payload ({} unused)", data.len() - pos));
+    }
+    let prog = Program { kind, graph };
+    prog.validate()?;
+    Ok(prog)
 }

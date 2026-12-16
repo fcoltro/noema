@@ -23,17 +23,19 @@ jobs:
       - name: Run formal verification, AOT, RL policy & bare-metal JIT test suite
         run: cargo test --release -- --nocapture
 
-      - name: Run NOEMA v0.3 9-phase discovery, RL self-play, AOT, CPU & GPU/PTX arena
+      - name: Run NOEMA v0.4 9-phase discovery, RL self-play, AOT, CPU & multi-target GPU arena
         run: cargo run --release
 
-      - name: Verify .nmac CLI toolchain & PTX GPU lowering (synth -> verify -> build -> ptx)
+      - name: Verify .nmac CLI, PTX Tensor Core, ARM64/NEON ELF64, and Python SDK
         shell: bash
         run: |
           ./target/release/noema synth examples/masked_blend.nmac -o artifacts/ci_blend.nma
           ./target/release/noema verify artifacts/ci_blend.nma --contract examples/masked_blend.nmac
           ./target/release/noema build artifacts/ci_blend.nma --out artifacts/ci_lib
           ./target/release/noema ptx artifacts/div13_mix_fold.nma | grep -q "noema_gpu_fold"
-          ./target/release/noema ptx --gemm sm_89 | grep -q "dp4a.s32.s32"
+          ./target/release/noema ptx --tc sm_89 | grep -q "mma.sync.aligned.m16n8k32"
+          ./target/release/noema arm64 artifacts/ci_blend.nma -o artifacts/ci_arm64.o
+          PYTHONPATH=python python3 -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')" || PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')"
 
       - name: Verify live Python FFI against zero-linker Windows PE32+ DLL
         if: runner.os == 'Windows'

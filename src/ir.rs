@@ -4,6 +4,11 @@ use std::fmt;
 /// Unique index of a node inside a NOEMA DAG.
 pub type NodeId = u32;
 
+/// Hard structural safety limits enforced on untrusted `.nma` binary graphs.
+pub const MAX_ARITY: u8 = 16;
+pub const MAX_NODES: usize = 65_536;
+pub const MAX_OUTPUTS: usize = 64;
+
 /// 128-bit Merkle-DAG structural hash (content address).
 /// Two semantically identical subgraphs always produce the exact same Hash128,
 /// regardless of node insertion order or external naming.
@@ -132,6 +137,21 @@ pub enum Op {
     // Branchless Ternary Select: cond != 0 ? a : b -> x86-64 CMOVNE
     Select(NodeId, NodeId, NodeId),
 
+    // IEEE-754 Single-Precision Floating-Point (`f32`) Operations (AVX2/FMA3 + GPU PTX + NEON + SPIR-V)
+    /// Exact IEEE-754 bit pattern for deterministic 128-bit Merkle content addressing.
+    FConst(u32),
+    FNeg(NodeId),
+    FAbs(NodeId),
+    FSqrt(NodeId),
+    FAdd(NodeId, NodeId),
+    FSub(NodeId, NodeId),
+    FMul(NodeId, NodeId),
+    FDiv(NodeId, NodeId),
+    FMin(NodeId, NodeId),
+    FMax(NodeId, NodeId),
+    /// Fused Multiply-Add: a * b + c (AVX2 `vfmadd231ps`, PTX `fma.rn.f32`, NEON `FMLA`, SPIR-V `Fma`)
+    FFma(NodeId, NodeId, NodeId),
+
     // DreamCoder-Style Learned Concept Macro-Opcode (0x80+)
     Macro { id: u16, args: Vec<NodeId> },
 }
@@ -178,13 +198,24 @@ impl Op {
             Op::MinU(_, _) => 0x28,
             Op::MaxU(_, _) => 0x29,
             Op::Select(_, _, _) => 0x30,
+            Op::FConst(_) => 0x40,
+            Op::FNeg(_) => 0x41,
+            Op::FAbs(_) => 0x42,
+            Op::FSqrt(_) => 0x43,
+            Op::FAdd(_, _) => 0x44,
+            Op::FSub(_, _) => 0x45,
+            Op::FMul(_, _) => 0x46,
+            Op::FDiv(_, _) => 0x47,
+            Op::FMin(_, _) => 0x48,
+            Op::FMax(_, _) => 0x49,
+            Op::FFma(_, _, _) => 0x4A,
             Op::Macro { .. } => 0x80,
         }
     }
 
     pub fn children(&self) -> Vec<NodeId> {
         match self {
-            Op::Arg(_) | Op::Const(_) => vec![],
+            Op::Arg(_) | Op::Const(_) | Op::FConst(_) => vec![],
             Op::Neg(a)
             | Op::Not(a)
             | Op::Abs(a)
@@ -194,7 +225,10 @@ impl Op {
             | Op::Bswap(a)
             | Op::Blsr(a)
             | Op::Blsi(a)
-            | Op::Blsmsk(a) => vec![*a],
+            | Op::Blsmsk(a)
+            | Op::FNeg(a)
+            | Op::FAbs(a)
+            | Op::FSqrt(a) => vec![*a],
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
@@ -219,8 +253,14 @@ impl Op {
             | Op::MinS(a, b)
             | Op::MaxS(a, b)
             | Op::MinU(a, b)
-            | Op::MaxU(a, b) => vec![*a, *b],
-            Op::Select(c, a, b) => vec![*c, *a, *b],
+            | Op::MaxU(a, b)
+            | Op::FAdd(a, b)
+            | Op::FSub(a, b)
+            | Op::FMul(a, b)
+            | Op::FDiv(a, b)
+            | Op::FMin(a, b)
+            | Op::FMax(a, b) => vec![*a, *b],
+            Op::Select(c, a, b) | Op::FFma(c, a, b) => vec![*c, *a, *b],
             Op::Macro { args, .. } => args.clone(),
         }
     }
@@ -266,6 +306,17 @@ impl Op {
             Op::MinU(a, b) => Op::MinU(m(a), m(b)),
             Op::MaxU(a, b) => Op::MaxU(m(a), m(b)),
             Op::Select(c, a, b) => Op::Select(m(c), m(a), m(b)),
+            Op::FConst(bits) => Op::FConst(*bits),
+            Op::FNeg(a) => Op::FNeg(m(a)),
+            Op::FAbs(a) => Op::FAbs(m(a)),
+            Op::FSqrt(a) => Op::FSqrt(m(a)),
+            Op::FAdd(a, b) => Op::FAdd(m(a), m(b)),
+            Op::FSub(a, b) => Op::FSub(m(a), m(b)),
+            Op::FMul(a, b) => Op::FMul(m(a), m(b)),
+            Op::FDiv(a, b) => Op::FDiv(m(a), m(b)),
+            Op::FMin(a, b) => Op::FMin(m(a), m(b)),
+            Op::FMax(a, b) => Op::FMax(m(a), m(b)),
+            Op::FFma(a, b, c) => Op::FFma(m(a), m(b), m(c)),
             Op::Macro { id, args } => Op::Macro {
                 id: *id,
                 args: args.iter().map(m).collect(),
@@ -288,6 +339,27 @@ impl Op {
                 | Op::MaxS(_, _)
                 | Op::MinU(_, _)
                 | Op::MaxU(_, _)
+                | Op::FAdd(_, _)
+                | Op::FMul(_, _)
+                | Op::FMin(_, _)
+                | Op::FMax(_, _)
+        )
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(
+            self,
+            Op::FConst(_)
+                | Op::FNeg(_)
+                | Op::FAbs(_)
+                | Op::FSqrt(_)
+                | Op::FAdd(_, _)
+                | Op::FSub(_, _)
+                | Op::FMul(_, _)
+                | Op::FDiv(_, _)
+                | Op::FMin(_, _)
+                | Op::FMax(_, _)
+                | Op::FFma(_, _, _)
         )
     }
 
@@ -307,6 +379,10 @@ impl Op {
             Op::MaxS(a, b) if a > b => Op::MaxS(b, a),
             Op::MinU(a, b) if a > b => Op::MinU(b, a),
             Op::MaxU(a, b) if a > b => Op::MaxU(b, a),
+            Op::FAdd(a, b) if a > b => Op::FAdd(b, a),
+            Op::FMul(a, b) if a > b => Op::FMul(b, a),
+            Op::FMin(a, b) if a > b => Op::FMin(b, a),
+            Op::FMax(a, b) if a > b => Op::FMax(b, a),
             other => other,
         }
     }
@@ -352,6 +428,17 @@ impl Op {
             Op::MinU(_, _) => "minu",
             Op::MaxU(_, _) => "maxu",
             Op::Select(_, _, _) => "sel",
+            Op::FConst(_) => "fconst",
+            Op::FNeg(_) => "fneg",
+            Op::FAbs(_) => "fabs",
+            Op::FSqrt(_) => "fsqrt",
+            Op::FAdd(_, _) => "fadd",
+            Op::FSub(_, _) => "fsub",
+            Op::FMul(_, _) => "fmul",
+            Op::FDiv(_, _) => "fdiv",
+            Op::FMin(_, _) => "fmin",
+            Op::FMax(_, _) => "fmax",
+            Op::FFma(_, _, _) => "ffma",
             Op::Macro { .. } => "macro",
         }
     }
@@ -392,6 +479,7 @@ impl Graph {
         let payload = match &op {
             Op::Arg(i) => *i as u64,
             Op::Const(v) => *v as u64,
+            Op::FConst(bits) => *bits as u64,
             Op::Macro { id, .. } => *id as u64,
             _ => 0,
         };
@@ -412,6 +500,30 @@ impl Graph {
         self.add(Op::Const(v))
     }
 
+    pub fn fc(&mut self, v: f32) -> NodeId {
+        self.add(Op::FConst(v.to_bits()))
+    }
+
+    /// Automatic FMA Fusion pass: rewrites `FAdd(FMul(a, b), c)` -> `FFma(a, b, c)`
+    /// for single-instruction AVX2 `vfmadd231ps` / NVIDIA PTX `fma.rn.f32` / ARM64 NEON `FMLA`!
+    pub fn fuse_f32_fma(&self) -> Graph {
+        let mut out = Graph::new(self.arity);
+        let mut map = vec![0u32; self.nodes.len()];
+        for (i, op) in self.nodes.iter().enumerate() {
+            let new_op = match *op {
+                Op::FAdd(lhs, rhs) => match (self.nodes[lhs as usize].clone(), self.nodes[rhs as usize].clone()) {
+                    (Op::FMul(a, b), _) => Op::FFma(map[a as usize], map[b as usize], map[rhs as usize]),
+                    (_, Op::FMul(a, b)) => Op::FFma(map[a as usize], map[b as usize], map[lhs as usize]),
+                    _ => Op::FAdd(map[lhs as usize], map[rhs as usize]),
+                },
+                _ => op.remap(&map),
+            };
+            map[i] = out.add(new_op);
+        }
+        out.outputs = self.outputs.iter().map(|&o| map[o as usize]).collect();
+        out.compact()
+    }
+
     pub fn set_output(&mut self, id: NodeId) {
         self.outputs = vec![id];
     }
@@ -428,6 +540,59 @@ impl Graph {
             .map(|&id| self.hashes[id as usize])
             .collect();
         Hash128::combine(0xFF, self.arity as u64, &out_hashes)
+    }
+
+    /// Structural validation gate: verifies topological DAG acyclicity, argument bounds,
+    /// output bounds, and safety caps. Guarantees compiler backends never see malformed graphs.
+    pub fn validate(&self, allow_macros: bool) -> Result<(), String> {
+        if self.arity > MAX_ARITY {
+            return Err(format!("graph arity {} exceeds MAX_ARITY ({})", self.arity, MAX_ARITY));
+        }
+        if self.nodes.len() > MAX_NODES {
+            return Err(format!("graph node count {} exceeds MAX_NODES ({})", self.nodes.len(), MAX_NODES));
+        }
+        if self.outputs.len() > MAX_OUTPUTS {
+            return Err(format!("graph output count {} exceeds MAX_OUTPUTS ({})", self.outputs.len(), MAX_OUTPUTS));
+        }
+        if self.hashes.len() != self.nodes.len() {
+            return Err("corrupted graph: hashes.len() != nodes.len()".into());
+        }
+        for (i, op) in self.nodes.iter().enumerate() {
+            let cur = i as NodeId;
+            match op {
+                Op::Arg(a) => {
+                    if *a >= self.arity {
+                        return Err(format!("node {i}: Arg({a}) out of bounds for arity {}", self.arity));
+                    }
+                }
+                Op::Macro { args, .. } => {
+                    if !allow_macros {
+                        return Err(format!("node {i}: unexpanded Macro op cannot be compiled directly"));
+                    }
+                    if args.len() > MAX_ARITY as usize {
+                        return Err(format!("node {i}: Macro arg count {} exceeds limit", args.len()));
+                    }
+                    for &c in args {
+                        if c >= cur {
+                            return Err(format!("node {i}: non-DAG child reference {c} >= {cur}"));
+                        }
+                    }
+                }
+                _ => {
+                    for c in op.children() {
+                        if c >= cur {
+                            return Err(format!("node {i}: non-DAG child reference {c} >= {cur}"));
+                        }
+                    }
+                }
+            }
+        }
+        for (oi, &out_id) in self.outputs.iter().enumerate() {
+            if (out_id as usize) >= self.nodes.len() {
+                return Err(format!("output[{oi}] = {out_id} out of bounds (nodes={})", self.nodes.len()));
+            }
+        }
+        Ok(())
     }
 
     /// Garbage-collect unreachable nodes and re-pack into minimal topological order.
@@ -503,6 +668,9 @@ impl Graph {
                     } else {
                         s.push_str(&format!("  v{i} = {v}\n"));
                     }
+                }
+                Op::FConst(bits) => {
+                    s.push_str(&format!("  v{i} = {:.6}f32\n", f32::from_bits(*bits)));
                 }
                 Op::Macro { id, args } => {
                     let arg_s: Vec<String> = args.iter().map(|a| format!("v{a}")).collect();
@@ -651,6 +819,19 @@ pub enum ProgramKind {
     DotI8 {
         schedule: LoopSchedule,
     },
+    /// Fused IEEE-754 single-precision (`f32`) elementwise array map:
+    /// `extern "C" fn(in_ptr: *const f32, out_ptr: *mut f32, len: usize, p0: f32)`.
+    /// `graph` has `Arg(0) = in[i]`, `Arg(1) = p0`, output[0] = `out[i]`.
+    ArrayMapF32 {
+        schedule: LoopSchedule,
+    },
+    /// Statically proved memory-safe branchless stream compaction filter:
+    /// `extern "C" fn(in_ptr: *const i64, out_ptr: *mut i64, len: usize, p0: i64) -> usize`.
+    /// Precondition (MemorySafetyContract): `out_cap >= len` and (`disjoint(in, out)` || `out == in`).
+    /// Inductive invariant: `0 <= write_idx <= read_idx < len` -> ZERO runtime bounds checks!
+    ArrayFilter {
+        schedule: LoopSchedule,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -714,6 +895,65 @@ impl Program {
         }
     }
 
+    pub fn array_map_f32(schedule: LoopSchedule, graph: Graph) -> Self {
+        Self {
+            kind: ProgramKind::ArrayMapF32 { schedule },
+            graph,
+        }
+    }
+
+    pub fn array_filter(schedule: LoopSchedule, graph: Graph) -> Self {
+        Self {
+            kind: ProgramKind::ArrayFilter { schedule },
+            graph,
+        }
+    }
+
+    /// Validate both the ProgramKind invariants and its underlying DAG before execution/compilation.
+    pub fn validate(&self) -> Result<(), String> {
+        self.graph.validate(false)?;
+        match &self.kind {
+            ProgramKind::Scalar => {
+                if self.graph.outputs.len() != 1 {
+                    return Err(format!("Scalar program requires 1 output, got {}", self.graph.outputs.len()));
+                }
+                if self.graph.arity > 4 {
+                    return Err(format!("Scalar x86/PTX ABI supports up to 4 args, got {}", self.graph.arity));
+                }
+            }
+            ProgramKind::InPlaceTuple { len } => {
+                if *len == 0 || *len > 12 {
+                    return Err(format!("InPlaceTuple len must be in 1..=12, got {len}"));
+                }
+                if self.graph.arity != *len || self.graph.outputs.len() != *len as usize {
+                    return Err(format!(
+                        "InPlaceTuple({len}) mismatch: arity={}, outputs={}",
+                        self.graph.arity,
+                        self.graph.outputs.len()
+                    ));
+                }
+            }
+            ProgramKind::ArrayFold { .. } | ProgramKind::ArrayScan { .. } => {
+                if self.graph.outputs.len() != 1 {
+                    return Err(format!("Array program requires 1 output, got {}", self.graph.outputs.len()));
+                }
+                if self.graph.arity > 3 {
+                    return Err(format!("Array program arity must be <= 3, got {}", self.graph.arity));
+                }
+            }
+            ProgramKind::ArrayMapF32 { .. } | ProgramKind::ArrayFilter { .. } => {
+                if self.graph.outputs.len() != 1 {
+                    return Err(format!("ArrayMap/Filter requires 1 output, got {}", self.graph.outputs.len()));
+                }
+                if self.graph.arity > 2 {
+                    return Err(format!("ArrayMap/Filter arity must be <= 2, got {}", self.graph.arity));
+                }
+            }
+            ProgramKind::ByteScan { .. } | ProgramKind::DotI8 { .. } => {}
+        }
+        Ok(())
+    }
+
     pub fn root_hash(&self) -> Hash128 {
         let (kind_tag, extra) = match &self.kind {
             ProgramKind::Scalar => (1u8, 0u64),
@@ -722,6 +962,8 @@ impl Program {
             ProgramKind::ArrayScan { .. } => (4u8, 0),
             ProgramKind::ByteScan { mode, .. } => (5u8, *mode as u64),
             ProgramKind::DotI8 { .. } => (6u8, 0),
+            ProgramKind::ArrayMapF32 { .. } => (7u8, 0),
+            ProgramKind::ArrayFilter { .. } => (8u8, 0),
         };
         Hash128::combine(kind_tag, extra, &[self.graph.root_hash()])
     }

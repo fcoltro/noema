@@ -114,6 +114,7 @@ pub struct CpuCaps {
     pub bmi1: bool,
     pub bmi2: bool,
     pub avx2: bool,
+    pub fma3: bool,
     pub popcnt: bool,
     pub lzcnt: bool,
 }
@@ -126,6 +127,7 @@ impl CpuCaps {
                 bmi1: std::arch::is_x86_feature_detected!("bmi1"),
                 bmi2: std::arch::is_x86_feature_detected!("bmi2"),
                 avx2: std::arch::is_x86_feature_detected!("avx2"),
+                fma3: std::arch::is_x86_feature_detected!("fma"),
                 popcnt: std::arch::is_x86_feature_detected!("popcnt"),
                 lzcnt: std::arch::is_x86_feature_detected!("lzcnt"),
             }
@@ -136,6 +138,7 @@ impl CpuCaps {
                 bmi1: false,
                 bmi2: false,
                 avx2: false,
+                fma3: false,
                 popcnt: false,
                 lzcnt: false,
             }
@@ -809,6 +812,83 @@ impl Asm {
     pub fn vpand(&mut self, dst: Ymm, s1: Ymm, s2: Ymm) {
         self.avx2_bin(0x01, 0xDB, "vpand", 1, dst, s1, s2);
     }
+
+    // --- Single-Precision IEEE-754 Float (`f32`) AVX2 + FMA3 + Scalar SSE Emitters ---
+    pub fn vmovups_load_ymm(&mut self, dst: Ymm, base: Reg, disp: i32) {
+        self.note(|| format!("vmovups ymm{}, [{} + {}]", dst.idx(), base.name(), disp));
+        self.vex3_l(dst.hi(), 0, base.hi(), 0x01, 0, 0, 1, 0);
+        self.code.push(0x10);
+        self.emit_mem_disp(dst.idx(), base, disp);
+    }
+    pub fn vmovups_store_ymm(&mut self, base: Reg, disp: i32, src: Ymm) {
+        self.note(|| format!("vmovups [{} + {}], ymm{}", base.name(), disp, src.idx()));
+        self.vex3_l(src.hi(), 0, base.hi(), 0x01, 0, 0, 1, 0);
+        self.code.push(0x11);
+        self.emit_mem_disp(src.idx(), base, disp);
+    }
+    pub fn vmovss_load_xmm(&mut self, dst: Ymm, base: Reg, disp: i32) {
+        self.note(|| format!("vmovss xmm{}, [{} + {}]", dst.idx(), base.name(), disp));
+        self.vex3_l(dst.hi(), 0, base.hi(), 0x01, 0, 0, 0, 2);
+        self.code.push(0x10);
+        self.emit_mem_disp(dst.idx(), base, disp);
+    }
+    pub fn vmovss_store_xmm(&mut self, base: Reg, disp: i32, src: Ymm) {
+        self.note(|| format!("vmovss [{} + {}], xmm{}", base.name(), disp, src.idx()));
+        self.vex3_l(src.hi(), 0, base.hi(), 0x01, 0, 0, 0, 2);
+        self.code.push(0x11);
+        self.emit_mem_disp(src.idx(), base, disp);
+    }
+    pub fn vmovd_from_gpr(&mut self, dst: Ymm, src: Reg) {
+        self.note(|| format!("vmovd xmm{}, {}", dst.idx(), src.name()));
+        self.vex3_l(dst.hi(), 0, src.hi(), 0x01, 0, 0, 0, 1);
+        self.code.push(0x6E);
+        self.modrm_rr(dst.idx(), src.idx());
+    }
+    pub fn vbroadcastss(&mut self, dst: Ymm, src: Ymm) {
+        self.note(|| format!("vbroadcastss ymm{}, xmm{}", dst.idx(), src.idx()));
+        self.vex3_l(dst.hi(), 0, src.hi(), 0x02, 0, 0, 1, 1);
+        self.code.push(0x18);
+        self.modrm_rr(dst.idx(), src.idx());
+    }
+    fn avx_f32_bin(&mut self, op: u8, name: &str, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) {
+        let (l, pp) = if vec8 { (1, 0) } else { (0, 2) };
+        self.note(|| format!("{} {}mm{}, {}mm{}, {}mm{}", name, if vec8 { "y" } else { "x" }, dst.idx(), if vec8 { "y" } else { "x" }, s1.idx(), if vec8 { "y" } else { "x" }, s2.idx()));
+        self.vex3_l(dst.hi(), 0, s2.hi(), 0x01, 0, s1.idx(), l, pp);
+        self.code.push(op);
+        self.modrm_rr(dst.idx(), s2.idx());
+    }
+    pub fn vaddps_or_ss(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) { self.avx_f32_bin(0x58, "vadd", vec8, dst, s1, s2); }
+    pub fn vsubps_or_ss(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) { self.avx_f32_bin(0x5C, "vsub", vec8, dst, s1, s2); }
+    pub fn vmulps_or_ss(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) { self.avx_f32_bin(0x59, "vmul", vec8, dst, s1, s2); }
+    pub fn vdivps_or_ss(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) { self.avx_f32_bin(0x5E, "vdiv", vec8, dst, s1, s2); }
+    pub fn vminps_or_ss(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) { self.avx_f32_bin(0x5D, "vmin", vec8, dst, s1, s2); }
+    pub fn vmaxps_or_ss(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) { self.avx_f32_bin(0x5F, "vmax", vec8, dst, s1, s2); }
+    pub fn vandps_l(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) {
+        self.vex3_l(dst.hi(), 0, s2.hi(), 0x01, 0, s1.idx(), if vec8 { 1 } else { 0 }, 0);
+        self.code.push(0x54);
+        self.modrm_rr(dst.idx(), s2.idx());
+    }
+    pub fn vxorps_l(&mut self, vec8: bool, dst: Ymm, s1: Ymm, s2: Ymm) {
+        self.vex3_l(dst.hi(), 0, s2.hi(), 0x01, 0, s1.idx(), if vec8 { 1 } else { 0 }, 0);
+        self.code.push(0x57);
+        self.modrm_rr(dst.idx(), s2.idx());
+    }
+    pub fn vsqrtps_or_ss(&mut self, vec8: bool, dst: Ymm, src: Ymm) {
+        if vec8 {
+            self.vex3_l(dst.hi(), 0, src.hi(), 0x01, 0, 0, 1, 0);
+        } else {
+            self.vex3_l(dst.hi(), 0, src.hi(), 0x01, 0, src.idx(), 0, 2);
+        }
+        self.code.push(0x51);
+        self.modrm_rr(dst.idx(), src.idx());
+    }
+    /// FMA3 `dst = a * b + dst` (`vfmadd231ps` when `vec8`, `vfmadd231ss` when scalar).
+    pub fn vfmadd231ps_or_ss(&mut self, vec8: bool, dst: Ymm, a: Ymm, b: Ymm) {
+        self.note(|| format!("vfmadd231{} ymm{}, ymm{}, ymm{}", if vec8 { "ps" } else { "ss" }, dst.idx(), a.idx(), b.idx()));
+        self.vex3_l(dst.hi(), 0, b.hi(), 0x02, 0, a.idx(), if vec8 { 1 } else { 0 }, 1);
+        self.code.push(if vec8 { 0xB8 } else { 0xB9 });
+        self.modrm_rr(dst.idx(), b.idx());
+    }
     pub fn vpand_xmm(&mut self, dst: Ymm, s1: Ymm, s2: Ymm) {
         self.avx2_bin(0x01, 0xDB, "vpand", 0, dst, s1, s2);
     }
@@ -930,7 +1010,7 @@ enum Loc {
     Spill(i32), // [rsp + offset]
 }
 
-const SAVE_SLOT_OFFSET: i32 = 112;
+const SAVE_SLOT_OFFSET: i32 = 0;
 
 /// Lower a pure scalar NOEMA DAG into native x86-64 machine code.
 /// Tracks whether any stack spills or SAVE_SLOT uses occurred (returns `(outputs, max_spill_used)`).
@@ -1129,7 +1209,7 @@ fn emit_dag(
     let mut locs: Vec<Option<Loc>> = vec![None; n];
     let mut free_regs: Vec<Reg> = alloc_pool.iter().rev().copied().collect();
     let mut active: Vec<(usize, Reg)> = Vec::new();
-    let mut next_spill_slot: i32 = 0;
+    let mut next_spill_slot: i32 = 1; // slot 0 ([rsp + 0]) is reserved for SAVE_SLOT_OFFSET!
     let arg_reg_set: HashSet<Reg> = arg_regs.iter().copied().collect();
 
     let alloc_loc = |free: &mut Vec<Reg>,
@@ -1742,6 +1822,7 @@ fn emit_dag(
                 locs[i] = Some(dst_loc);
             }
             Op::Macro { .. } => panic!("expand learned macros before native compilation"),
+            _ => panic!("float op encountered in integer GPR emit_dag"),
         }
     }
 
@@ -2430,6 +2511,7 @@ fn compile_array_fold_avx2(
 /// Automatically uses zero-overhead leaf ABI (ZERO stack pushes/pops!) whenever possible,
 /// and 256-bit AVX2 SIMD vectorization when enabled in `LoopSchedule`.
 pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, String> {
+    prog.validate()?;
     let caps = CpuCaps::detect();
     let g = prog.graph.compact();
 
@@ -2483,7 +2565,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
             for &r in &callee_saved {
                 asm.push(r);
             }
-            asm.sub_ri(Reg::Rsp, 120);
+            asm.sub_ri(Reg::Rsp, 1032); // 16B aligned (64+8+1032=1104); 128 spill slots + SAVE_SLOT(0)
             let arg_dest = [Reg::R12, Reg::R13, Reg::R14, Reg::R15];
             for k in 0..arity {
                 asm.mov_rr(arg_dest[k], ABI_ARGS[k]);
@@ -2497,7 +2579,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 Loc::Reg(r) => asm.mov_rr(Reg::Rax, r),
                 Loc::Spill(off) => asm.load64(Reg::Rax, Reg::Rsp, off),
             }
-            asm.add_ri(Reg::Rsp, 120);
+            asm.add_ri(Reg::Rsp, 1032);
             for &r in callee_saved.iter().rev() {
                 asm.pop(r);
             }
@@ -2560,7 +2642,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
             for &r in &callee_saved {
                 asm.push(r);
             }
-            asm.sub_ri(Reg::Rsp, 120);
+            asm.sub_ri(Reg::Rsp, 1032);
             asm.mov_rr(Reg::Rbp, PTR_ARG);
             let tuple_regs = [
                 Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::R12, Reg::R13, Reg::R14, Reg::R15,
@@ -2580,7 +2662,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                     }
                 }
             }
-            asm.add_ri(Reg::Rsp, 120);
+            asm.add_ri(Reg::Rsp, 1032);
             for &r in callee_saved.iter().rev() {
                 asm.pop(r);
             }
@@ -2605,7 +2687,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
             for &r in &callee_saved {
                 asm.push(r);
             }
-            asm.sub_ri(Reg::Rsp, 120);
+            asm.sub_ri(Reg::Rsp, 1032);
 
             #[cfg(unix)]
             {
@@ -2712,7 +2794,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 }
             }
             asm.mov_rr(Reg::Rax, acc_regs[0]);
-            asm.add_ri(Reg::Rsp, 120);
+            asm.add_ri(Reg::Rsp, 1032);
             for &r in callee_saved.iter().rev() {
                 asm.pop(r);
             }
@@ -2729,7 +2811,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
             for &r in &callee_saved {
                 asm.push(r);
             }
-            asm.sub_ri(Reg::Rsp, 120);
+            asm.sub_ri(Reg::Rsp, 1032);
 
             #[cfg(unix)]
             {
@@ -2806,7 +2888,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 asm.patch_rel32(j_skip_tail);
             }
             asm.mov_rr(Reg::Rax, Reg::R12);
-            asm.add_ri(Reg::Rsp, 120);
+            asm.add_ri(Reg::Rsp, 1032);
             for &r in callee_saved.iter().rev() {
                 asm.pop(r);
             }
@@ -2821,7 +2903,363 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
 
         // --- REAL-WORLD KILLER WEDGE B: OVERFLOW-FREE AVX2 QUANTIZED INT8 AI DOT PRODUCT ---
         ProgramKind::DotI8 { schedule } => compile_dot_i8(schedule, caps, record_notes),
+
+        // --- STEP 3: FUSED IEEE-754 F32 AVX2 + FMA3 ELEMENTWISE ARRAY MAP (8x f32/YMM!) ---
+        ProgramKind::ArrayMapF32 { schedule } => compile_array_map_f32(&g, schedule, caps, record_notes),
+
+        // --- STEP 4: STATICALLY PROVED BRANCHLESS STREAM COMPACTION (`ArrayFilter`) ---
+        ProgramKind::ArrayFilter { schedule } => compile_array_filter(&g, schedule, caps, record_notes),
     }
+}
+
+/// Compile a statically-proved memory-safe branchless `ArrayFilter` kernel!
+/// Signature: `extern "C" fn(in_ptr: *const i64, out_ptr: *mut i64, len: usize, p0: i64) -> usize`.
+/// Uses speculative in-bounds write `[out_ptr] = x` followed by branchless `out_ptr += (pred != 0) * 8`,
+/// achieving ZERO data-dependent branch mispredictions while statically guaranteeing `0 <= w <= i < len`!
+fn compile_array_filter(
+    g: &Graph,
+    schedule: &LoopSchedule,
+    caps: CpuCaps,
+    record_notes: bool,
+) -> Result<JitCode, String> {
+    let mut asm = Asm::new(record_notes);
+    let callee_saved = [Reg::Rbx, Reg::Rbp, Reg::Rsi, Reg::Rdi, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+    for &r in &callee_saved {
+        asm.push(r);
+    }
+    asm.sub_ri(Reg::Rsp, 1032);
+
+    #[cfg(unix)]
+    {
+        // Normalize SysV AMD64 (RDI=in, RSI=out, RDX=len, RCX=p0) -> (RCX, RDX, R8, R9)
+        asm.mov_rr(Reg::R9, Reg::Rcx);
+        asm.mov_rr(Reg::R8, Reg::Rdx);
+        asm.mov_rr(Reg::Rdx, Reg::Rsi);
+        asm.mov_rr(Reg::Rcx, Reg::Rdi);
+    }
+
+    // RBX = in_cursor, RSI = in_end, RDI = out_cursor, R12 = out_start, R8 = p0, R9 = x
+    asm.mov_rr(Reg::Rbx, Reg::Rcx);
+    asm.lea_sib(Reg::Rsi, Reg::Rbx, Reg::R8, 8, 0);
+    asm.mov_rr(Reg::Rdi, Reg::Rdx);
+    asm.mov_rr(Reg::R12, Reg::Rdx);
+    asm.mov_rr(Reg::R8, Reg::R9); // p0 -> R8
+
+    let dag_pool = [Reg::R10, Reg::R11, Reg::R13, Reg::R14, Reg::R15, Reg::Rbp];
+
+    asm.cmp_rr(Reg::Rbx, Reg::Rsi);
+    let j_done = asm.jcc_placeholder(Cond::Ae);
+
+    let loop_top = asm.code.len();
+    if schedule.prefetch_dist > 0 {
+        asm.prefetcht0(Reg::Rbx, schedule.prefetch_dist as i32);
+    }
+    asm.load64(Reg::R9, Reg::Rbx, 0); // x = *in_cursor
+    let (outs, _) = emit_dag(
+        &mut asm,
+        g,
+        &[Reg::R9, Reg::R8],
+        &dag_pool,
+        caps,
+        schedule.use_bmi,
+        schedule.use_lea,
+    );
+    // Speculative store BEFORE conditional pointer advance: statically proved 0 <= w <= i < len <= out_cap!
+    asm.store64(Reg::Rdi, 0, Reg::R9);
+    match outs[0] {
+        Loc::Reg(r) => asm.test_rr(r, r),
+        Loc::Spill(off) => {
+            asm.load64(Reg::Rax, Reg::Rsp, off);
+            asm.test_rr(Reg::Rax, Reg::Rax);
+        }
+    }
+    asm.setcc_zext(Cond::Ne, Reg::Rax);
+    asm.lea_sib(Reg::Rdi, Reg::Rdi, Reg::Rax, 8, 0); // ZERO-BRANCH pointer advance!
+    asm.add_ri(Reg::Rbx, 8);
+    asm.cmp_rr(Reg::Rbx, Reg::Rsi);
+    asm.jcc_back(Cond::B, loop_top);
+    asm.patch_rel32(j_done);
+
+    // Return count = (out_cursor - out_start) >> 3
+    asm.mov_rr(Reg::Rax, Reg::Rdi);
+    asm.sub_rr(Reg::Rax, Reg::R12);
+    asm.shift_imm(5, "shr", Reg::Rax, 3);
+
+    asm.add_ri(Reg::Rsp, 1032);
+    for &r in callee_saved.iter().rev() {
+        asm.pop(r);
+    }
+    asm.ret();
+    JitCode::from_bytes(asm.code, asm.notes)
+}
+
+/// Compile ANY fused `ArrayMapF32` `.nma` DAG into 256-bit AVX2 + FMA3 native x86-64 machine code!
+/// Signature: `extern "C" fn(in_ptr: *const f32, out_ptr: *mut f32, len: usize, p0: f32)`.
+fn compile_array_map_f32(
+    g: &Graph,
+    schedule: &LoopSchedule,
+    caps: CpuCaps,
+    record_notes: bool,
+) -> Result<JitCode, String> {
+    let mut asm = Asm::new(record_notes);
+    let use_avx2 = caps.avx2;
+    let use_fma = caps.fma3;
+
+    // Normalize ABI FIRST while XMM0/XMM3 hold `p0` before any save/clobber!
+    // Win64: RCX=in, RDX=out, R8=len, XMM3=p0
+    // SysV : RDI=in, RSI=out, RDX=len, XMM0=p0
+    let callee_saved = [Reg::Rbx, Reg::Rbp, Reg::Rsi, Reg::Rdi, Reg::R12, Reg::R13, Reg::R14, Reg::R15];
+    for &r in &callee_saved {
+        asm.push(r);
+    }
+    // Frame = 1032 bytes (64+8+1032 = 1104, 16-byte aligned!):
+    //   [rsp +   0 .. 160] : saved XMM6..XMM15
+    //   [rsp + 160 .. 480] : hoisted FConst / abs_mask / neg_mask spills (10 x 32B)
+    //   [rsp + 480 .. 1024]: per-node YMM spill slots (17 x 32B)
+    asm.sub_ri(Reg::Rsp, 1032);
+    for k in 0..10u8 {
+        asm.vmovdqu_store_xmm(Reg::Rsp, (k as i32) * 16, Ymm(6 + k));
+    }
+
+    #[cfg(windows)]
+    {
+        asm.vbroadcastss(Ymm(0), Ymm(3)); // YMM0 = broadcast(p0)
+    }
+    #[cfg(unix)]
+    {
+        asm.vbroadcastss(Ymm(0), Ymm(0)); // YMM0 = broadcast(p0)
+        asm.mov_rr(Reg::R8, Reg::Rdx);
+        asm.mov_rr(Reg::Rdx, Reg::Rsi);
+        asm.mov_rr(Reg::Rcx, Reg::Rdi);
+    }
+
+    // RBX = in_ptr, RSI = out_ptr, RDI = len
+    asm.mov_rr(Reg::Rbx, Reg::Rcx);
+    asm.mov_rr(Reg::Rsi, Reg::Rdx);
+    asm.mov_rr(Reg::Rdi, Reg::R8);
+
+    // Hoist unique FConst values + abs/neg bitmasks into YMM1..YMM7 (overflow -> stack [160..480])
+    let mut next_hoist_y = 1u8;
+    let mut next_hoist_sp = 160i32;
+    let mut hoist_f32_bits = |asm: &mut Asm, bits: u32| -> VLoc {
+        asm.mov_ri(Reg::Rax, bits as i64);
+        if next_hoist_y <= 7 {
+            let y = Ymm(next_hoist_y);
+            next_hoist_y += 1;
+            asm.vmovd_from_gpr(y, Reg::Rax);
+            asm.vbroadcastss(y, y);
+            VLoc::Ymm(y)
+        } else {
+            let off = next_hoist_sp;
+            next_hoist_sp += 32;
+            asm.vmovd_from_gpr(Ymm(14), Reg::Rax);
+            asm.vbroadcastss(Ymm(14), Ymm(14));
+            asm.vmovups_store_ymm(Reg::Rsp, off, Ymm(14));
+            VLoc::Spill(off)
+        }
+    };
+
+    let mut const_locs: HashMap<u32, VLoc> = HashMap::new();
+    let mut need_abs = false;
+    let mut need_neg = false;
+    for op in &g.nodes {
+        match *op {
+            Op::FConst(b) => {
+                if !const_locs.contains_key(&b) {
+                    let loc = hoist_f32_bits(&mut asm, b);
+                    const_locs.insert(b, loc);
+                }
+            }
+            Op::FAbs(_) => need_abs = true,
+            Op::FNeg(_) => need_neg = true,
+            _ => {}
+        }
+    }
+    let abs_loc = if need_abs { Some(hoist_f32_bits(&mut asm, 0x7FFF_FFFF)) } else { None };
+    let neg_loc = if need_neg { Some(hoist_f32_bits(&mut asm, 0x8000_0000)) } else { None };
+
+    // Scratch YMMs: YMM13, YMM14, YMM15; input x in YMM12; DAG alloc pool = [next_hoist_y .. 12]
+    let x_ymm = Ymm(12);
+    let dag_pool: Vec<Ymm> = (next_hoist_y..12).map(Ymm).collect();
+
+    let emit_f32_dag = |asm: &mut Asm, vec8: bool| -> Ymm {
+        let n = g.nodes.len();
+        let mut last_use = vec![0usize; n];
+        for (i, op) in g.nodes.iter().enumerate() {
+            for c in op.children() {
+                last_use[c as usize] = i;
+            }
+        }
+        for &o in &g.outputs {
+            last_use[o as usize] = n;
+        }
+        let mut locs: Vec<Option<VLoc>> = vec![None; n];
+        let mut free: Vec<Ymm> = dag_pool.iter().rev().copied().collect();
+        let mut active: Vec<(usize, Ymm)> = Vec::new();
+        let mut sp = 480i32;
+
+        let s1 = Ymm(13);
+        let s2 = Ymm(14);
+        let s3 = Ymm(15);
+
+        let load_v = |asm: &mut Asm, loc: VLoc, scratch: Ymm| -> Ymm {
+            match loc {
+                VLoc::Ymm(y) => y,
+                VLoc::Spill(off) => {
+                    asm.vmovups_load_ymm(scratch, Reg::Rsp, off);
+                    scratch
+                }
+            }
+        };
+
+        for (i, op) in g.nodes.iter().enumerate() {
+            let mut idx = 0;
+            while idx < active.len() {
+                let (owner, r) = active[idx];
+                if last_use[owner] < i {
+                    active.swap_remove(idx);
+                    free.push(r);
+                } else {
+                    idx += 1;
+                }
+            }
+            let alloc = |free: &mut Vec<Ymm>, active: &mut Vec<(usize, Ymm)>, sp: &mut i32| -> VLoc {
+                if let Some(r) = free.pop() {
+                    active.push((i, r));
+                    VLoc::Ymm(r)
+                } else {
+                    let off = *sp;
+                    *sp += 32;
+                    VLoc::Spill(off)
+                }
+            };
+            let store_v = |asm: &mut Asm, dst: VLoc, src: Ymm| {
+                if let VLoc::Spill(off) = dst {
+                    asm.vmovups_store_ymm(Reg::Rsp, off, src);
+                }
+            };
+
+            match *op {
+                Op::Arg(0) => locs[i] = Some(VLoc::Ymm(x_ymm)),
+                Op::Arg(1) => locs[i] = Some(VLoc::Ymm(Ymm(0))),
+                Op::FConst(b) => locs[i] = Some(const_locs[&b]),
+                Op::FNeg(a) => {
+                    let dst = alloc(&mut free, &mut active, &mut sp);
+                    let dy = match dst { VLoc::Ymm(r) => r, VLoc::Spill(_) => s1 };
+                    let ra = load_v(asm, locs[a as usize].unwrap(), s1);
+                    let rm = load_v(asm, neg_loc.unwrap(), s2);
+                    asm.vxorps_l(vec8, dy, ra, rm);
+                    store_v(asm, dst, dy);
+                    locs[i] = Some(dst);
+                }
+                Op::FAbs(a) => {
+                    let dst = alloc(&mut free, &mut active, &mut sp);
+                    let dy = match dst { VLoc::Ymm(r) => r, VLoc::Spill(_) => s1 };
+                    let ra = load_v(asm, locs[a as usize].unwrap(), s1);
+                    let rm = load_v(asm, abs_loc.unwrap(), s2);
+                    asm.vandps_l(vec8, dy, ra, rm);
+                    store_v(asm, dst, dy);
+                    locs[i] = Some(dst);
+                }
+                Op::FSqrt(a) => {
+                    let dst = alloc(&mut free, &mut active, &mut sp);
+                    let dy = match dst { VLoc::Ymm(r) => r, VLoc::Spill(_) => s1 };
+                    let ra = load_v(asm, locs[a as usize].unwrap(), s1);
+                    asm.vsqrtps_or_ss(vec8, dy, ra);
+                    store_v(asm, dst, dy);
+                    locs[i] = Some(dst);
+                }
+                Op::FAdd(a, b) | Op::FSub(a, b) | Op::FMul(a, b) | Op::FDiv(a, b) | Op::FMin(a, b) | Op::FMax(a, b) => {
+                    let dst = alloc(&mut free, &mut active, &mut sp);
+                    let dy = match dst { VLoc::Ymm(r) => r, VLoc::Spill(_) => s1 };
+                    let ra = load_v(asm, locs[a as usize].unwrap(), s1);
+                    let rb = load_v(asm, locs[b as usize].unwrap(), s2);
+                    match *op {
+                        Op::FAdd(_, _) => asm.vaddps_or_ss(vec8, dy, ra, rb),
+                        Op::FSub(_, _) => asm.vsubps_or_ss(vec8, dy, ra, rb),
+                        Op::FMul(_, _) => asm.vmulps_or_ss(vec8, dy, ra, rb),
+                        Op::FDiv(_, _) => asm.vdivps_or_ss(vec8, dy, ra, rb),
+                        Op::FMin(_, _) => asm.vminps_or_ss(vec8, dy, ra, rb),
+                        Op::FMax(_, _) => asm.vmaxps_or_ss(vec8, dy, ra, rb),
+                        _ => unreachable!(),
+                    }
+                    store_v(asm, dst, dy);
+                    locs[i] = Some(dst);
+                }
+                Op::FFma(a, b, c) => {
+                    let dst = alloc(&mut free, &mut active, &mut sp);
+                    let dy = match dst { VLoc::Ymm(r) => r, VLoc::Spill(_) => s3 };
+                    let ra = load_v(asm, locs[a as usize].unwrap(), s1);
+                    let rb = load_v(asm, locs[b as usize].unwrap(), s2);
+                    let rc = load_v(asm, locs[c as usize].unwrap(), s3);
+                    if use_fma {
+                        // Avoid clobbering ra/rb if dy == ra or dy == rb by computing into s3 first when aliasing!
+                        let target = if dy == ra || dy == rb { s3 } else { dy };
+                        asm.vmovdqu_rr(target, rc);
+                        asm.vfmadd231ps_or_ss(vec8, target, ra, rb);
+                        if target != dy {
+                            asm.vmovdqu_rr(dy, target);
+                        }
+                    } else {
+                        asm.vmulps_or_ss(vec8, s3, ra, rb);
+                        asm.vaddps_or_ss(vec8, dy, s3, rc);
+                    }
+                    store_v(asm, dst, dy);
+                    locs[i] = Some(dst);
+                }
+                _ => panic!("non-f32 op in ArrayMapF32"),
+            }
+        }
+        load_v(asm, locs[g.outputs[0] as usize].unwrap(), s1)
+    };
+
+    // Main AVX2/FMA3 vector loop (8 * unroll f32 elements per iteration!)
+    if use_avx2 {
+        let unroll = schedule.unroll.clamp(1, 4) as usize;
+        let step = unroll * 8;
+        asm.cmp_ri(Reg::Rdi, step as i32);
+        let j_skip_vec = asm.jcc_placeholder(Cond::B);
+        let vloop = asm.code.len();
+        if schedule.prefetch_dist > 0 {
+            asm.prefetcht0(Reg::Rbx, schedule.prefetch_dist as i32);
+        }
+        for u in 0..unroll {
+            let off = (u * 32) as i32;
+            asm.vmovups_load_ymm(x_ymm, Reg::Rbx, off);
+            let out_y = emit_f32_dag(&mut asm, true);
+            asm.vmovups_store_ymm(Reg::Rsi, off, out_y);
+        }
+        asm.add_ri(Reg::Rbx, (step * 4) as i32);
+        asm.add_ri(Reg::Rsi, (step * 4) as i32);
+        asm.sub_ri(Reg::Rdi, step as i32);
+        asm.cmp_ri(Reg::Rdi, step as i32);
+        asm.jcc_back(Cond::Ae, vloop);
+        asm.patch_rel32(j_skip_vec);
+    }
+
+    // Scalar SSE cleanup tail (handles arbitrary non-multiple-of-8 lengths cleanly!)
+    asm.test_rr(Reg::Rdi, Reg::Rdi);
+    let j_skip_tail = asm.jcc_placeholder(Cond::E);
+    let tail_top = asm.code.len();
+    asm.vmovss_load_xmm(x_ymm, Reg::Rbx, 0);
+    let out_s = emit_f32_dag(&mut asm, false);
+    asm.vmovss_store_xmm(Reg::Rsi, 0, out_s);
+    asm.add_ri(Reg::Rbx, 4);
+    asm.add_ri(Reg::Rsi, 4);
+    asm.sub_ri(Reg::Rdi, 1);
+    asm.jcc_back(Cond::Ne, tail_top);
+    asm.patch_rel32(j_skip_tail);
+
+    for k in 0..10u8 {
+        asm.vmovdqu_load_xmm(Ymm(6 + k), Reg::Rsp, (k as i32) * 16);
+    }
+    asm.vzeroupper();
+    asm.add_ri(Reg::Rsp, 1032);
+    for &r in callee_saved.iter().rev() {
+        asm.pop(r);
+    }
+    asm.ret();
+    JitCode::from_bytes(asm.code, asm.notes)
 }
 
 /// Compile high-throughput byte-stream scanner (`IsAscii`, `CountByte`, `CountJsonStructural`).

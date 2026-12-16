@@ -1,29 +1,12 @@
 #![allow(dead_code)]
 
-mod aot;
-mod bench;
-mod codec;
-mod contract_dsl;
-mod cuda_rt;
-mod egraph;
-mod eval;
-mod evolution;
-mod gpu_ptx;
-mod hetero;
-mod ir;
-mod jit;
-mod library;
-mod policy;
-mod sat;
-mod verifier;
-mod x86_64;
-
 use std::env;
 use std::fs;
 use std::path::Path;
 
-use aot::{ExportedKernel, write_aot_bundle};
-use bench::{
+use noema::aot::{ExportedKernel, write_aot_bundle};
+use noema::arm64::{compile_program_arm64, emit_arm64_elf64_obj};
+use noema::bench::{
     BenchResult, bench_array_kernel, bench_byte_scan, bench_dot_i8, bench_scalar1, bench_scalar2,
     bench_sort, rust_arx_scan_expert, rust_arx_scan_idiomatic, rust_avg_u64_expert,
     rust_avg_u64_idiomatic, rust_bit_parity_expert, rust_bit_parity_idiomatic,
@@ -34,23 +17,27 @@ use bench::{
     rust_is_pow2_expert, rust_is_pow2_idiomatic, rust_sort4_expert, rust_sort4_idiomatic,
     rust_sort5_expert, rust_sort5_idiomatic, rust_sort6_expert, rust_sort6_idiomatic,
 };
-use codec::{decode_program, encode_graph, encode_program};
-use contract_dsl::{ContractSpec, parse_contract_file};
-use cuda_rt::CudaRuntime;
-use egraph::{CostModel, superoptimize};
-use evolution::{
+use noema::codec::{decode_program, encode_graph, encode_program};
+use noema::contract_dsl::{ContractSpec, parse_contract_file};
+use noema::cuda_rt::CudaRuntime;
+use noema::egraph::{CostModel, superoptimize};
+use noema::evolution::{
     evolve_array_kernel, evolve_byte_scan, evolve_dot_i8, synthesize_scalar,
     synthesize_sort_network,
 };
-use gpu_ptx::{
-    compile_array_fold_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx, compile_gemm_i8_ptx,
+use noema::gpu_ptx::{
+    compile_array_fold_ptx, compile_array_map_f32_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx,
+    compile_gemm_i8_ptx, compile_gemm_i8_tensorcore_ptx,
 };
-use hetero::{HeteroBenchRow, run_heterogeneous_showcase};
-use ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, Op, Program};
-use library::ConceptLibrary;
-use policy::{NeuralPolicy, policy_guided_synthesize, run_self_play_rl_training};
-use verifier::{Contract, ProofStatus, Rng64};
-use x86_64::{CpuCaps, compile_program};
+use noema::hetero::{HeteroBenchRow, run_heterogeneous_showcase};
+use noema::ir::{self, ByteScanKind, CombineOp, Graph, LoopSchedule, Op, Program};
+use noema::jit;
+use noema::library::ConceptLibrary;
+use noema::policy::{NeuralPolicy, policy_guided_synthesize, run_self_play_rl_training};
+use noema::spirv::{compile_array_map_f32_spirv, spirv_words_to_bytes};
+use noema::verifier::{Contract, ProofStatus, Rng64, verify_egraph_rewrite};
+use noema::vulkan_rt::VulkanComputeRuntime;
+use noema::x86_64::{CpuCaps, compile_program};
 
 fn build_ref_is_pow2() -> Graph {
     let mut g = Graph::new(1);
@@ -219,12 +206,12 @@ fn save_nma(dir: &Path, name: &str, prog: &Program) -> Vec<u8> {
 fn run_demo() {
     let caps = CpuCaps::detect();
     println!("================================================================================");
-    println!("  NOEMA v0.3 — Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph");
-    println!("               Superoptimizer, RL Policy & Heterogeneous CPU/AVX2 + GPU/PTX");
+    println!("  NOEMA v0.4 — Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph");
+    println!("               Superoptimizer, RL Policy & x86-64/ARM64 + CUDA-TC/Vulkan GPU");
     println!("================================================================================");
     println!(
-        "  Host CPU Features: AVX2={} | BMI1={} | BMI2={} | POPCNT={} | LZCNT={}",
-        caps.avx2, caps.bmi1, caps.bmi2, caps.popcnt, caps.lzcnt
+        "  Host CPU Features: AVX2={} | FMA3={} | BMI1={} | BMI2={} | POPCNT={} | LZCNT={}",
+        caps.avx2, caps.fma3, caps.bmi1, caps.bmi2, caps.popcnt, caps.lzcnt
     );
     println!("  Comparison Target: rustc --release (LLVM 23, -C opt-level=3 -C target-cpu=native)");
     println!();
@@ -374,10 +361,15 @@ fn run_demo() {
     let data: Vec<i64> = (0..array_len).map(|_| rng.next_i64() % 100_000).collect();
     let udata: Vec<i64> = (0..array_len).map(|_| (rng.next_u64() >> 4) as i64).collect();
 
-    let ev_filter = evolve_array_kernel("filter_sum", &build_naive_filter_sum(), &data, 0, 0);
-    let ev_clamp = evolve_array_kernel("clamp_affine_sum", &build_naive_clamp_affine(), &data, -20_000, 20_000);
-    let ev_div13 = evolve_array_kernel("div13_mix_fold", &build_naive_div13_mix(), &udata, 0, 0);
-    let ev_arx = evolve_array_kernel("arx_stream_hash", &build_naive_arx_scan(), &udata, 0x1234_5678, 0x9e37_79b9);
+    let naive_filter = build_naive_filter_sum();
+    let naive_clamp = build_naive_clamp_affine();
+    let naive_div13 = build_naive_div13_mix();
+    let naive_arx = build_naive_arx_scan();
+
+    let ev_filter = evolve_array_kernel("filter_sum", &naive_filter, &data, 0, 0);
+    let ev_clamp = evolve_array_kernel("clamp_affine_sum", &naive_clamp, &data, -20_000, 20_000);
+    let ev_div13 = evolve_array_kernel("div13_mix_fold", &naive_div13, &udata, 0, 0);
+    let ev_arx = evolve_array_kernel("arx_stream_hash", &naive_arx, &udata, 0x1234_5678, 0x9e37_79b9);
 
     let filter_bytes = save_nma(artifact_dir, "filter_sum", &ev_filter.best_program);
     let clamp_bytes = save_nma(artifact_dir, "clamp_affine_sum", &ev_clamp.best_program);
@@ -394,7 +386,14 @@ fn run_demo() {
     aot_exports.push(ExportedKernel::from_program("noema_div13_mix", &ev_div13.best_program).unwrap());
     aot_exports.push(ExportedKernel::from_program("noema_arx_scan", &ev_arx.best_program).unwrap());
 
-    for ev in [&ev_filter, &ev_clamp, &ev_div13, &ev_arx] {
+    for (ev, orig) in [
+        (&ev_filter, &naive_filter),
+        (&ev_clamp, &naive_clamp),
+        (&ev_div13, &naive_div13),
+        (&ev_arx, &naive_arx),
+    ] {
+        let tv = verify_egraph_rewrite(&orig.graph, &ev.best_program.graph);
+        assert!(!matches!(tv, ProofStatus::Failed { .. }), "E-graph translation validation failed for {}", ev.name);
         let sched = match &ev.best_program.kind {
             ir::ProgramKind::ArrayFold { schedule, .. } | ir::ProgramKind::ArrayScan { schedule } => {
                 format!(
@@ -406,9 +405,9 @@ fn run_demo() {
             _ => String::new(),
         };
         println!(
-            "  [EVOLVED]    {:<18} | E-graph: {:>2} rewrites | {:.2} -> {:.2} cyc/el ({:.2}x) | {}",
+            "  [EVOLVED]    {:<16} | {:<23} | {:.2}->{:.2} cyc/el ({:.2}x) | {}",
             ev.name,
-            ev.egraph_stats.rewrites_applied,
+            format!("{tv}"),
             ev.naive_cycles_per_elem,
             ev.best_cycles_per_elem,
             ev.naive_cycles_per_elem / ev.best_cycles_per_elem.max(1e-6),
@@ -683,12 +682,19 @@ fn run_demo() {
             println!("  Static `.nma -> PTX` GPU compilation is still available via `noema ptx <file.nma>`.");
         }
     }
+    if let Ok(vk) = VulkanComputeRuntime::try_init() {
+        println!(
+            "  Vulkan GPU   : {} via zero-dep vulkan-1.dll/libvulkan.so (cross-vendor SPIR-V 1.0 ready!)",
+            vk.device_name
+        );
+    }
 
     println!();
     println!("  Try CLI commands:");
-    println!("    noema gpu                                                          # Live CPU vs GPU vs Hybrid");
+    println!("    noema gpu                                                          # Live CPU vs RTX CUDA/TC vs Hybrid");
     println!("    noema ptx artifacts/div13_mix_fold.nma                             # Emit NVIDIA PTX assembly");
-    println!("    noema ptx --gemm sm_89                                             # Emit tiled dp4a GemmI8 PTX");
+    println!("    noema ptx --tc sm_89                                               # Emit Tensor Core mma.sync PTX");
+    println!("    noema arm64 artifacts/masked_blend.nma -o artifacts/blend_arm64.o  # Emit ARM64/NEON ELF64 .o");
     println!("    noema synth examples/masked_blend.nmac -o artifacts/custom_blend.nma");
     println!("    noema build artifacts/custom_blend.nma --out artifacts/custom_lib");
     println!("    noema verify artifacts/custom_blend.nma --contract examples/masked_blend.nmac");
@@ -777,48 +783,89 @@ fn cmd_gpu() {
     }
 }
 
-fn cmd_ptx(nma_path: &str, sm_target: &str) {
+fn cmd_arm64(nma_path: &str, out_obj: Option<&str>) -> Result<(), String> {
+    let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
+    let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
+    let asm = compile_program_arm64(&prog, true)?;
+    println!(
+        "=== NOEMA .nma -> ARM64 / AArch64 + NEON ({} instructions, {} bytes) ===",
+        asm.words.len(),
+        asm.words.len() * 4
+    );
+    for note in &asm.notes {
+        println!("  {note}");
+    }
+    if let Some(out_p) = out_obj {
+        let stem = Path::new(nma_path).file_stem().and_then(|s| s.to_str()).unwrap_or("kernel");
+        let elf = emit_arm64_elf64_obj(&format!("noema_{stem}"), &prog)?;
+        fs::write(out_p, &elf).map_err(|e| format!("failed writing {out_p}: {e}"))?;
+        println!("  Wrote ARM64 ELF64 (EM_AARCH64=183) object -> `{out_p}` ({} bytes)", elf.len());
+    }
+    Ok(())
+}
+
+fn cmd_spirv(nma_path: &str, out_spv: &str) -> Result<(), String> {
+    let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
+    let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
+    let words = compile_array_map_f32_spirv(&prog)?;
+    let bytes = spirv_words_to_bytes(&words);
+    fs::write(out_spv, &bytes).map_err(|e| format!("failed writing {out_spv}: {e}"))?;
+    println!(
+        "Compiled `{nma_path}` ({}) -> Vulkan SPIR-V 1.0 `{out_spv}` ({} words, {} bytes)",
+        prog.root_hash(),
+        words.len(),
+        bytes.len()
+    );
+    Ok(())
+}
+
+fn cmd_ptx(nma_path: &str, sm_target: &str) -> Result<(), String> {
     if nma_path == "--gemm" || nma_path == "gemm" {
         println!("// NOEMA Quantized AI GemmI8 (16x16 Bank-Conflict-Free Tiled dp4a.s32.s32) -> NVIDIA PTX ({sm_target})");
         print!("{}", compile_gemm_i8_ptx(sm_target));
-        return;
+        return Ok(());
     }
-    let data = fs::read(nma_path).unwrap_or_else(|e| panic!("failed reading {nma_path}: {e}"));
-    let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed decoding {nma_path}: {e}"));
+    if nma_path == "--tc" || nma_path == "tc" {
+        println!("// NOEMA Quantized AI GemmI8-TC (NVIDIA Tensor Core mma.sync.aligned.m16n8k32) -> PTX ({sm_target})");
+        print!("{}", compile_gemm_i8_tensorcore_ptx(sm_target));
+        return Ok(());
+    }
+    let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
+    let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
     let ptx = match &prog.kind {
-        ir::ProgramKind::ArrayFold { .. } => compile_array_fold_ptx(&prog, sm_target, 256)
-            .unwrap_or_else(|e| panic!("PTX compile error: {e}")),
+        ir::ProgramKind::ArrayFold { .. } => compile_array_fold_ptx(&prog, sm_target, 256)?,
         ir::ProgramKind::ByteScan { mode, .. } => compile_byte_scan_ptx(*mode, sm_target, 256),
         ir::ProgramKind::DotI8 { .. } => compile_dot_i8_ptx(sm_target, 256),
+        ir::ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_ptx(&prog, sm_target)?,
         other => {
-            eprintln!("PTX lowering currently supports ArrayFold, ByteScan, and DotI8 (got {other:?}).");
-            std::process::exit(1);
+            return Err(format!("PTX lowering supports ArrayFold, ByteScan, DotI8, and ArrayMapF32 (got {other:?})"));
         }
     };
     println!("// NOEMA .nma -> NVIDIA PTX ({sm_target}) | source={nma_path} | Merkle={}", prog.root_hash());
     print!("{ptx}");
+    Ok(())
 }
 
-fn cmd_synth(contract_path: &str, out_path: &str) {
+fn cmd_synth(contract_path: &str, out_path: &str) -> Result<(), String> {
     let spec = parse_contract_file(Path::new(contract_path))
-        .unwrap_or_else(|e| panic!("contract parse error: {e}"));
+        .map_err(|e| format!("contract parse error: {e}"))?;
     println!("=== NOEMA Synthesis from Boundary Contract: {} ===", spec.name());
 
     let loaded_policy = NeuralPolicy::load_binary(Path::new("artifacts/noema.nmap")).ok();
     let prog = match &spec {
         ContractSpec::ScalarExpr { .. } => {
-            let c = spec.to_verifier_contract().unwrap();
+            let c = spec.to_verifier_contract().ok_or("invalid scalar contract")?;
             let graph = if let Some(ref pol) = loaded_policy {
                 if let Some((g, cands, proof)) = policy_guided_synthesize(&c, pol, 3, 40_000) {
                     println!("  [RL-POLICY SYNTH] {} | {} cands | {} ops", proof, cands, g.op_count());
                     g
                 } else {
-                    let rep = synthesize_scalar(&c, None, 4, 800_000).expect("synthesis failed");
+                    let rep = synthesize_scalar(&c, None, 4, 800_000).ok_or("synthesis failed")?;
                     println!("  [CEGIS SYNTH] {} | {} cands | {} ops", rep.proof, rep.candidates_evaluated, rep.graph.op_count());
                     rep.graph
                 }
             } else {
-                let rep = synthesize_scalar(&c, None, 4, 800_000).expect("synthesis failed");
+                let rep = synthesize_scalar(&c, None, 4, 800_000).ok_or("synthesis failed")?;
                 println!("  [CEGIS SYNTH] {} | {} cands | {} ops", rep.proof, rep.candidates_evaluated, rep.graph.op_count());
                 rep.graph
             };
@@ -837,7 +884,7 @@ fn cmd_synth(contract_path: &str, out_path: &str) {
                 }),
                 ref_graph: None,
             };
-            let rep = synthesize_scalar(&c, None, 3, 200_000).expect("example synthesis failed");
+            let rep = synthesize_scalar(&c, None, 3, 200_000).ok_or("example synthesis failed")?;
             println!("  [EXAMPLE SYNTH] {} | {} ops", rep.proof, rep.graph.op_count());
             Program::scalar(rep.graph)
         }
@@ -853,7 +900,7 @@ fn cmd_synth(contract_path: &str, out_path: &str) {
             Program::in_place_tuple(*n as u8, rep.graph)
         }
         ContractSpec::ArrayFold { name, .. } | ContractSpec::ArrayScan { name, .. } => {
-            let seed = spec.to_seed_program().unwrap();
+            let seed = spec.to_seed_program().ok_or("failed building seed program")?;
             let mut rng = Rng64(0x5177_C0DE);
             let sample: Vec<i64> = (0..16_384).map(|_| rng.next_i64() % 10_000).collect();
             let ev = evolve_array_kernel(name, &seed, &sample, 0, 1000);
@@ -876,45 +923,48 @@ fn cmd_synth(contract_path: &str, out_path: &str) {
         }
     };
 
+    prog.validate()?;
     let bytes = encode_program(&prog);
     if let Some(parent) = Path::new(out_path).parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
         }
     }
-    fs::write(out_path, &bytes).unwrap_or_else(|e| panic!("failed writing {out_path}: {e}"));
+    fs::write(out_path, &bytes).map_err(|e| format!("failed writing {out_path}: {e}"))?;
     println!("  Saved `{out_path}` ({} bytes, Merkle root {})", bytes.len(), prog.root_hash());
+    Ok(())
 }
 
-fn cmd_build(nma_paths: &[String], out_base: &str) {
+fn cmd_build(nma_paths: &[String], out_base: &str) -> Result<(), String> {
     let mut kernels = Vec::new();
     for p in nma_paths {
-        let data = fs::read(p).unwrap_or_else(|e| panic!("failed reading {p}: {e}"));
-        let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed decoding {p}: {e}"));
+        let data = fs::read(p).map_err(|e| format!("failed reading {p}: {e}"))?;
+        let prog = decode_program(&data).map_err(|e| format!("failed decoding {p}: {e}"))?;
         let stem = Path::new(p)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("kernel");
         let sym = format!("noema_{stem}");
-        kernels.push(ExportedKernel::from_program(&sym, &prog).expect("AOT compile failed"));
+        kernels.push(ExportedKernel::from_program(&sym, &prog)?);
     }
     let out_p = Path::new(out_base);
     let dir = out_p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let base = out_p.file_name().and_then(|s| s.to_str()).unwrap_or("noema_lib");
-    let bundle = write_aot_bundle(dir, base, &kernels).expect("AOT bundle write failed");
+    let bundle = write_aot_bundle(dir, base, &kernels)?;
     println!("=== NOEMA AOT Build Complete ({} symbols) ===", kernels.len());
     println!("  DLL    : {} ({} bytes)", bundle.dll_path, bundle.dll_bytes);
     println!("  COFF   : {}", bundle.obj_path);
     println!("  ELF64  : {}", bundle.elf_path);
     println!("  Header : {}", bundle.header_path);
     println!("  Python : {}", bundle.py_path);
+    Ok(())
 }
 
-fn cmd_verify(nma_path: &str, contract_path: &str) {
-    let data = fs::read(nma_path).unwrap_or_else(|e| panic!("failed reading {nma_path}: {e}"));
-    let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed decoding {nma_path}: {e}"));
+fn cmd_verify(nma_path: &str, contract_path: &str) -> Result<(), String> {
+    let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
+    let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
     let spec = parse_contract_file(Path::new(contract_path))
-        .unwrap_or_else(|e| panic!("contract parse error: {e}"));
+        .map_err(|e| format!("contract parse error: {e}"))?;
     if let Some(c) = spec.to_verifier_contract() {
         let status = c.verify(&prog.graph, false);
         println!("=== NOEMA Formal Verification Gate ===");
@@ -922,17 +972,18 @@ fn cmd_verify(nma_path: &str, contract_path: &str) {
         println!("  Contract : {contract_path} ({})", spec.name());
         println!("  Result   : {status}");
         if matches!(status, ProofStatus::Failed { .. }) {
-            std::process::exit(1);
+            return Err("verification failed".into());
         }
     } else {
         println!("Verified kernel structure for `{nma_path}` against `{contract_path}`.");
     }
+    Ok(())
 }
 
-fn inspect_file(path: &str) {
-    let data = fs::read(path).unwrap_or_else(|e| panic!("failed to read {path}: {e}"));
-    let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed to decode {path}: {e}"));
-    let jit = compile_program(&prog, true).expect("failed to compile");
+fn inspect_file(path: &str) -> Result<(), String> {
+    let data = fs::read(path).map_err(|e| format!("failed to read {path}: {e}"))?;
+    let prog = decode_program(&data).map_err(|e| format!("failed to decode {path}: {e}"))?;
+    let jit = compile_program(&prog, true)?;
     println!("=== NOEMA Binary Artifact Inspection: {path} ===");
     println!("File Size     : {} bytes (raw non-text binary IR)", data.len());
     println!("Merkle Root   : {}", prog.root_hash());
@@ -948,27 +999,27 @@ fn inspect_file(path: &str) {
         println!("  {line}");
     }
     println!("Raw x86-64 Hex: {}", jit.hex_dump());
+    Ok(())
 }
 
 fn main() {
     let args: Vec<String> = env::args().collect();
-    match args.get(1).map(|s| s.as_str()) {
-        Some("inspect") => {
-            if let Some(p) = args.get(2) {
-                inspect_file(p);
-            } else {
-                eprintln!("Usage: noema inspect <file.nma>");
+    let res: Result<(), String> = match args.get(1).map(|s| s.as_str()) {
+        Some("inspect") => match args.get(2) {
+            Some(p) => inspect_file(p),
+            None => Err("Usage: noema inspect <file.nma>".into()),
+        },
+        Some("synth") => match args.get(2) {
+            Some(contract) => {
+                let out = if args.get(3).map(|s| s.as_str()) == Some("-o") {
+                    args.get(4).map(|s| s.as_str()).ok_or_else(|| "missing output path after -o".to_string())
+                } else {
+                    Ok("out.nma")
+                };
+                out.and_then(|o| cmd_synth(contract, o))
             }
-        }
-        Some("synth") => {
-            let contract = args.get(2).expect("Usage: noema synth <file.nmac> -o <out.nma>");
-            let out = if args.get(3).map(|s| s.as_str()) == Some("-o") {
-                args.get(4).expect("missing output path after -o").as_str()
-            } else {
-                "out.nma"
-            };
-            cmd_synth(contract, out);
-        }
+            None => Err("Usage: noema synth <file.nmac> -o <out.nma>".into()),
+        },
         Some("build") => {
             let mut inputs = Vec::new();
             let mut out_base = "artifacts/noema_lib".to_string();
@@ -985,26 +1036,55 @@ fn main() {
                 i += 1;
             }
             if inputs.is_empty() {
-                eprintln!("Usage: noema build <a.nma> [b.nma ...] --out <dir/name>");
-                std::process::exit(1);
-            }
-            cmd_build(&inputs, &out_base);
-        }
-        Some("verify") => {
-            let nma = args.get(2).expect("Usage: noema verify <file.nma> --contract <file.nmac>");
-            let contract = if args.get(3).map(|s| s.as_str()) == Some("--contract") {
-                args.get(4).expect("missing path after --contract")
+                Err("Usage: noema build <a.nma> [b.nma ...] --out <dir/name>".into())
             } else {
-                args.get(3).expect("missing contract path")
-            };
-            cmd_verify(nma, contract);
+                cmd_build(&inputs, &out_base)
+            }
         }
-        Some("gpu") => cmd_gpu(),
-        Some("ptx") => {
-            let nma = args.get(2).expect("Usage: noema ptx <file.nma> [sm_89]");
-            let sm = args.get(3).map(|s| s.as_str()).unwrap_or("sm_89");
-            cmd_ptx(nma, sm);
+        Some("verify") => match args.get(2) {
+            Some(nma) => {
+                let contract = if args.get(3).map(|s| s.as_str()) == Some("--contract") {
+                    args.get(4).map(|s| s.as_str()).ok_or_else(|| "missing path after --contract".to_string())
+                } else {
+                    args.get(3).map(|s| s.as_str()).ok_or_else(|| "missing contract path".to_string())
+                };
+                contract.and_then(|c| cmd_verify(nma, c))
+            }
+            None => Err("Usage: noema verify <file.nma> --contract <file.nmac>".into()),
+        },
+        Some("gpu") => {
+            cmd_gpu();
+            Ok(())
         }
+        Some("ptx") => match args.get(2) {
+            Some(nma) => {
+                let sm = args.get(3).map(|s| s.as_str()).unwrap_or("sm_89");
+                cmd_ptx(nma, sm)
+            }
+            None => Err("Usage: noema ptx <file.nma | --gemm | --tc> [sm_89]".into()),
+        },
+        Some("arm64") => match args.get(2) {
+            Some(nma) => {
+                let out = if args.get(3).map(|s| s.as_str()) == Some("-o") {
+                    args.get(4).map(|s| s.as_str())
+                } else {
+                    None
+                };
+                cmd_arm64(nma, out)
+            }
+            None => Err("Usage: noema arm64 <file.nma> [-o out.o]".into()),
+        },
+        Some("spirv") => match args.get(2) {
+            Some(nma) => {
+                let out = if args.get(3).map(|s| s.as_str()) == Some("-o") {
+                    args.get(4).map(|s| s.as_str()).unwrap_or("out.spv")
+                } else {
+                    "out.spv"
+                };
+                cmd_spirv(nma, out)
+            }
+            None => Err("Usage: noema spirv <file.nma> -o <out.spv>".into()),
+        },
         Some("train") => {
             let out = if args.get(2).map(|s| s.as_str()) == Some("-o") {
                 args.get(3).map(|s| s.as_str()).unwrap_or("artifacts/noema.nmap")
@@ -1017,24 +1097,36 @@ fn main() {
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            rl.policy.save_binary(Path::new(out)).unwrap();
-            println!(
-                "Trained NOEMA RL policy ({} episodes, {:.1}ms) -> `{out}` | Held-out: {} -> {} cands",
-                rl.synthetic_episodes, rl.train_elapsed_ms, rl.untrained_total_cands, rl.trained_total_cands
-            );
+            rl.policy.save_binary(Path::new(out)).map(|_| {
+                println!(
+                    "Trained NOEMA RL policy ({} episodes, {:.1}ms) -> `{out}` | Held-out: {} -> {} cands",
+                    rl.synthetic_episodes, rl.train_elapsed_ms, rl.untrained_total_cands, rl.trained_total_cands
+                );
+            })
         }
-        _ => run_demo(),
+        _ => {
+            run_demo();
+            Ok(())
+        }
+    };
+    if let Err(e) = res {
+        eprintln!("noema error: {e}");
+        std::process::exit(1);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aot::{emit_linux_elf64_obj, emit_windows_coff_obj, emit_windows_pe_dll};
-    use crate::contract_dsl::parse_contract_str;
-    use crate::egraph::compute_magic_udiv64;
-    use crate::eval::eval_scalar;
-    use crate::sat::{EquivalenceProof, prove_graphs_equivalent};
+    use noema::aot::{emit_linux_elf64_obj, emit_windows_coff_obj, emit_windows_pe_dll};
+    use noema::cache::MerkleCache;
+    use noema::contract_dsl::parse_contract_str;
+    use noema::egraph::compute_magic_udiv64;
+    use noema::eval::{self, eval_array_filter, eval_map_f32, eval_scalar};
+    use noema::module::NoemaModule;
+    use noema::runtime::{BackendRoute, Engine};
+    use noema::sat::{EquivalenceProof, prove_graphs_equivalent};
+    use noema::verifier::{MemorySafetyContract, MemorySafetyProof};
 
     #[test]
     fn test_magic_udiv64_all_divisors() {
@@ -1388,5 +1480,461 @@ mod tests {
         let mut got = vec![0i64; m * n];
         rt.copy_dtoh(&mut got, &d_c).unwrap();
         assert_eq!(got, expected, "Live CUDA tiled dp4a GemmI8 edge-size mismatch!");
+    }
+
+    #[test]
+    fn test_untrusted_nma_decoder_never_panics() {
+        let valid = encode_program(&Program::scalar(build_ref_masked_blend()));
+        assert!(decode_program(&valid).is_ok());
+
+        // Trailing garbage must be rejected
+        let mut with_trail = valid.clone();
+        with_trail.push(0xAA);
+        assert!(decode_program(&with_trail).is_err());
+
+        // Every truncation must fail cleanly without panicking
+        for len in 0..valid.len() {
+            assert!(decode_program(&valid[..len]).is_err());
+        }
+
+        // Forged huge ULEB128 node/output counts + 500 random corrupted blobs must never panic!
+        let hostile_payloads: Vec<Vec<u8>> = vec![
+            b"NMA\x00\x01\x01\x01\xFF\xFF\xFF\xFF\x0F".to_vec(), // huge node count
+            b"NMA\x00\x01\x01\xFF\x00\x00".to_vec(),             // arity 255 > MAX_ARITY
+            b"NMA\x00\x01\x01\x01\x01\x01\x05\x01\x00".to_vec(), // Arg(5) >= arity 1
+            b"NMA\x00\x01\x01\x01\x01\x80".to_vec(),             // truncated Macro argc
+            b"NMA\x00\x01\x01\x01\x01\x01\x00\xFF\xFF\xFF\x0F".to_vec(), // huge output count
+        ];
+        for p in &hostile_payloads {
+            assert!(decode_program(p).is_err());
+        }
+        let mut rng = Rng64(0xF022_B175_CAFE_BABE);
+        for _ in 0..500 {
+            let mut mutated = valid.clone();
+            let flips = (rng.next_u64() % 4) + 1;
+            for _ in 0..flips {
+                let idx = rng.gen_range(mutated.len());
+                mutated[idx] ^= (rng.next_u64() & 0xFF) as u8;
+            }
+            // May decode if mutation happened to preserve validity, must NEVER panic!
+            let _ = decode_program(&mutated);
+        }
+    }
+
+    #[test]
+    fn test_egraph_translation_validation_sat() {
+        for (name, orig) in [
+            ("filter_sum", build_naive_filter_sum().graph),
+            ("clamp_affine", build_naive_clamp_affine().graph),
+            ("arx_scan", build_naive_arx_scan().graph),
+            ("masked_blend", build_ref_masked_blend()),
+        ] {
+            let (opt, _) = superoptimize(&orig, CostModel::default());
+            let proof = verify_egraph_rewrite(&orig, &opt);
+            assert_eq!(
+                proof,
+                ProofStatus::SatProvedAllInputs,
+                "Expected full 64-bit SAT translation validation proof for {name}, got {proof}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_x86_register_spill_stress() {
+        // Build a wide DAG with 28 simultaneously live values to force heavy stack spilling (>16 spills!)
+        let mut g = Graph::new(3);
+        let a = g.arg(0);
+        let b = g.arg(1);
+        let c = g.arg(2);
+        let mut live = Vec::new();
+        for k in 1..=28i64 {
+            let ck = g.c(k * 7 + 3);
+            let t1 = g.add(Op::Add(a, ck));
+            let t2 = g.add(Op::Xor(t1, b));
+            let t3 = g.add(Op::Sub(t2, c));
+            let t4 = if k % 2 == 0 {
+                g.add(Op::Rol(t3, ck))
+            } else {
+                g.add(Op::Mul(t3, ck))
+            };
+            live.push(t4);
+        }
+        // Reduce ALL 28 simultaneously live values in reverse order so none die early!
+        let mut acc = live[27];
+        for k in (0..27).rev() {
+            acc = if k % 3 == 0 {
+                g.add(Op::Xor(acc, live[k]))
+            } else {
+                g.add(Op::Add(acc, live[k]))
+            };
+        }
+        g.set_output(acc);
+
+        let prog = Program::scalar(g.clone());
+        let jit = compile_program(&prog, false).unwrap();
+        let f = jit.as_fn3();
+        let mut rng = Rng64(0x5911_CAFE_DEAD_0001);
+        for _ in 0..2000 {
+            let x = rng.next_i64();
+            let y = rng.next_i64();
+            let z = rng.next_i64();
+            assert_eq!(f(x, y, z), eval_scalar(&g, &[x, y, z]));
+        }
+    }
+
+    #[test]
+    fn test_merkle_cache_and_auto_dispatch_engine() {
+        let tmp_dir = std::env::temp_dir().join("noema_test_cache_v04");
+        let _ = fs::remove_dir_all(&tmp_dir);
+        let mut engine = Engine::with_cache(MerkleCache::open(&tmp_dir));
+
+        let contract = "contract cached_blend\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n";
+        let (p1, hit1) = engine.compile_contract_str(contract).unwrap();
+        assert!(!hit1, "first compile must miss cache");
+        let (p2, hit2) = engine.compile_contract_str(contract).unwrap();
+        assert!(hit2, "second compile must hit Merkle cache");
+        assert_eq!(p1.root_hash(), p2.root_hash());
+        assert_eq!(engine.run_scalar3(&p2, 0xFF00, 0x00FF, 0x0F0F).unwrap(), 0xF00F);
+
+        // Verify auto-dispatch routing on ArrayFold (small -> Cpu1T, medium -> CpuMultiThread, large -> Hybrid if GPU)
+        let (g_opt, _) = superoptimize(&build_naive_clamp_affine().graph, CostModel::default());
+        let fold = Program::array_fold(
+            0,
+            CombineOp::Add,
+            LoopSchedule {
+                unroll: 4,
+                accumulators: 4,
+                use_bmi: true,
+                use_lea: true,
+                prefetch_dist: 256,
+                vectorize_avx2: true,
+            },
+            g_opt,
+        );
+        let small: Vec<i64> = (0..1024).map(|i| i * 3 - 500).collect();
+        let (r_s, route_s) = engine.run_array_fold(&fold, &small, -100, 100).unwrap();
+        assert_eq!(route_s, BackendRoute::Cpu1T);
+        assert_eq!(r_s, eval::eval_array_program(&fold, &small, -100, 100));
+
+        let med: Vec<i64> = (0..32_768).map(|i| (i * 17) % 1000 - 500).collect();
+        let (r_m, route_m) = engine.run_array_fold(&fold, &med, -100, 100).unwrap();
+        assert!(matches!(route_m, BackendRoute::CpuMultiThread { .. } | BackendRoute::Cpu1T));
+        assert_eq!(r_m, eval::eval_array_program(&fold, &med, -100, 100));
+
+        // Large 16 MiB array routes to HybridCpuGpu when GPU is present!
+        let large: Vec<i64> = (0..2_097_152).map(|i| (i * 13) % 1000 - 500).collect();
+        let (r_l, route_l) = engine.run_array_fold(&fold, &large, -100, 100).unwrap();
+        if engine.has_gpu() {
+            assert!(matches!(route_l, BackendRoute::HybridCpuGpu { .. }), "got {route_l}");
+        }
+        assert_eq!(r_l, eval::eval_array_program(&fold, &large, -100, 100));
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_f32_fused_fma_avx2_and_ptx() {
+        let mut g = Graph::new(2);
+        let x = g.arg(0);
+        let p0 = g.arg(1);
+        let c05 = g.fc(0.5);
+        let ceps = g.fc(1e-4);
+        let cz = g.fc(0.0);
+        let xp = g.add(Op::FMul(x, p0));
+        let num = g.add(Op::FAdd(xp, c05)); // fuses to FFma!
+        let xx = g.add(Op::FMul(x, x));
+        let xxe = g.add(Op::FAdd(xx, ceps));
+        let den = g.add(Op::FSqrt(xxe));
+        let q = g.add(Op::FDiv(num, den));
+        let aq = g.add(Op::FAbs(q));
+        let out = g.add(Op::FMax(aq, cz));
+        g.set_output(out);
+
+        let fused = g.fuse_f32_fma();
+        assert!(fused.nodes.iter().any(|op| matches!(op, Op::FFma(_, _, _))));
+
+        let prog = Program::array_map_f32(
+            LoopSchedule {
+                unroll: 2,
+                accumulators: 1,
+                use_bmi: true,
+                use_lea: true,
+                prefetch_dist: 0,
+                vectorize_avx2: true,
+            },
+            fused,
+        );
+        // Binary .nma round-trip check
+        let bytes = encode_program(&prog);
+        let dec = decode_program(&bytes).unwrap();
+        assert_eq!(dec.root_hash(), prog.root_hash());
+
+        // PTX codegen check (runs everywhere including CPU-only CI)
+        let ptx = compile_array_map_f32_ptx(&prog, "sm_89").unwrap();
+        assert!(ptx.contains("fma.rn.f32"));
+        assert!(ptx.contains("sqrt.rn.f32"));
+
+        // AVX2/FMA3 JIT across all edge lengths
+        let jit = compile_program(&prog, false).unwrap();
+        let f = jit.as_map_f32_fn();
+        let input: Vec<f32> = (0..260).map(|i| (i as f32 - 130.0) * 0.13).collect();
+        for &len in &[0usize, 1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 257] {
+            let mut got = vec![0.0f32; len];
+            let mut exp = vec![0.0f32; len];
+            f(input.as_ptr(), got.as_mut_ptr(), len, 1.75);
+            eval_map_f32(&prog, &input[..len], &mut exp, 1.75);
+            for i in 0..len {
+                assert!(
+                    (got[i] - exp[i]).abs() <= 1e-5,
+                    "ArrayMapF32 mismatch len={len} i={i}: got={} exp={}",
+                    got[i],
+                    exp[i]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_live_tensorcore_mma_sync_if_available() {
+        let ptx_tc = compile_gemm_i8_tensorcore_ptx("sm_89");
+        assert!(ptx_tc.contains("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32"));
+
+        let Ok(rt) = CudaRuntime::try_init() else {
+            return;
+        };
+        if rt.info.sm_major < 8 {
+            return;
+        }
+        // Non-multiple-of-64/32 edge dimensions M=77, N=45, K=128!
+        let (m, n, k) = (77usize, 45usize, 128usize);
+        let w: Vec<i8> = (0..m * k).map(|i| ((i * 7 + 3) % 15) as i8 - 7).collect();
+        let x: Vec<i8> = (0..n * k).map(|i| ((i * 11 + 5) % 15) as i8 - 7).collect();
+        let mut expected = vec![0i64; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut s = 0i64;
+                for j in 0..k {
+                    s += (w[r * k + j] as i64) * (x[c * k + j] as i64);
+                }
+                expected[r * n + c] = s;
+            }
+        }
+        let k_tc = rt.load_ptx(&compile_gemm_i8_tensorcore_ptx(&rt.info.sm_target()), "noema_gpu_gemm_i8_tc").unwrap();
+        let d_w = rt.alloc_bytes(w.len()).unwrap();
+        let d_x = rt.alloc_bytes(x.len()).unwrap();
+        let d_c = rt.alloc_bytes(m * n * 8).unwrap();
+        rt.copy_htod(&d_w, &w).unwrap();
+        rt.copy_htod(&d_x, &x).unwrap();
+        let mut pw = d_w.ptr;
+        let mut px = d_x.ptr;
+        let mut pc = d_c.ptr;
+        let mut pm = m as u32;
+        let mut pn = n as u32;
+        let mut pk4 = (k / 4) as u32;
+        let grid = (((m + 63) / 64) * ((n + 31) / 32)) as u32;
+        let mut args: [*mut std::ffi::c_void; 6] = [
+            &mut pw as *mut _ as *mut _,
+            &mut px as *mut _ as *mut _,
+            &mut pc as *mut _ as *mut _,
+            &mut pm as *mut _ as *mut _,
+            &mut pn as *mut _ as *mut _,
+            &mut pk4 as *mut _ as *mut _,
+        ];
+        k_tc.launch(grid, 128, std::ptr::null_mut(), &mut args).unwrap();
+        rt.sync().unwrap();
+        let mut got = vec![0i64; m * n];
+        rt.copy_dtoh(&mut got, &d_c).unwrap();
+        assert_eq!(got, expected, "Live NVIDIA Tensor Core mma.sync GemmI8 edge-size mismatch!");
+    }
+
+    #[test]
+    fn test_merkle_module_composition_and_tamper_detection() {
+        let mut module = NoemaModule::new();
+        let h_blend = module
+            .insert(Some("masked_blend"), Program::scalar(superoptimize(&build_ref_masked_blend(), CostModel::default()).0))
+            .unwrap();
+        let h_clear = module
+            .insert(Some("clear_lsb"), Program::scalar(superoptimize(&build_ref_clear_lsb(), CostModel::default()).0))
+            .unwrap();
+
+        // Compose a new graph calling BOTH verified subgraphs purely by their 128-bit Merkle roots!
+        let mut composed = Graph::new(3);
+        let a = composed.arg(0);
+        let b = composed.arg(1);
+        let m = composed.arg(2);
+        let blended = module.inline_call_by_hash(&mut composed, h_blend, &[a, b, m]).unwrap();
+        let cleared = module.inline_call_by_hash(&mut composed, h_clear, &[blended]).unwrap();
+        composed.set_output(cleared);
+
+        let prog = Program::scalar(composed.compact());
+        let h_comp = module.insert(Some("blend_then_clear_lsb"), prog.clone()).unwrap();
+        let jit = compile_program(&prog, false).unwrap();
+        let f = jit.as_fn3();
+        let mut rng = Rng64(0xC0DE_4444_1234_5678);
+        for _ in 0..1000 {
+            let x = rng.next_i64();
+            let y = rng.next_i64();
+            let z = rng.next_i64();
+            let bl = (x & !z) | (y & z);
+            let exp = ((bl as u64) & (bl as u64).wrapping_sub(1)) as i64;
+            assert_eq!(f(x, y, z), exp);
+        }
+
+        // Round-trip `.nmam` binary module bundle & verify tamper detection!
+        let mut bundle = module.encode_bundle();
+        let decoded = NoemaModule::decode_bundle(&bundle).unwrap();
+        assert_eq!(decoded.get_by_name("blend_then_clear_lsb").unwrap().root_hash(), h_comp);
+
+        // Flip 1 bit inside the stored Merkle hash header -> MUST reject tamper cleanly!
+        bundle[12] ^= 0x01;
+        assert!(NoemaModule::decode_bundle(&bundle).is_err());
+    }
+
+    #[test]
+    fn test_branchless_array_filter_and_memory_safety_proof() {
+        // Predicate: keep x iff x > p0 (`LtS(p0, x)`)
+        let mut g = Graph::new(2);
+        let x = g.arg(0);
+        let thr = g.arg(1);
+        let keep = g.add(Op::LtS(thr, x));
+        g.set_output(keep);
+        let prog = Program::array_filter(LoopSchedule::default(), g);
+
+        // Binary `.nma` round-trip check
+        let bytes = encode_program(&prog);
+        assert_eq!(decode_program(&bytes).unwrap().root_hash(), prog.root_hash());
+
+        let jit = compile_program(&prog, false).unwrap();
+        let f = jit.as_array_filter_fn();
+        let mut rng = Rng64(0xF117_E400_CAFE_BABE);
+        let data: Vec<i64> = (0..4096).map(|_| rng.next_i64() % 1000).collect();
+
+        // Verify MemorySafetyContract proves disjoint & in-place safe, and rejects undersized/partial overlap!
+        let mut out = vec![0i64; 4096];
+        let ok_contract = MemorySafetyContract { in_len: 4096, out_cap: 4096, allow_in_place: true };
+        assert_eq!(ok_contract.prove_call(data.as_ptr(), out.as_mut_ptr()), MemorySafetyProof::ProvedZeroOob);
+        let small_contract = MemorySafetyContract { in_len: 4096, out_cap: 100, allow_in_place: true };
+        assert!(matches!(small_contract.prove_call(data.as_ptr(), out.as_mut_ptr()), MemorySafetyProof::Violated(_)));
+        let partial_overlap = MemorySafetyContract { in_len: 100, out_cap: 100, allow_in_place: true };
+        assert!(matches!(
+            partial_overlap.prove_call(out.as_ptr(), unsafe { out.as_mut_ptr().add(1) }),
+            MemorySafetyProof::Violated(_)
+        ));
+
+        // Verify bit-exact disjoint compaction across all edge lengths
+        for &len in &[0usize, 1, 2, 3, 7, 15, 31, 64, 513, 4096] {
+            let mut got = vec![0i64; len.max(1)];
+            let mut exp = vec![0i64; len.max(1)];
+            let got_n = f(data.as_ptr(), got.as_mut_ptr(), len, 0);
+            let exp_n = eval_array_filter(&prog, &data[..len], &mut exp, 0);
+            assert_eq!(got_n, exp_n);
+            assert_eq!(&got[..got_n], &exp[..exp_n]);
+        }
+
+        // Verify monotone IN-PLACE compaction (`out_ptr == in_ptr`) works cleanly!
+        let mut inplace = data.clone();
+        assert_eq!(
+            ok_contract.prove_call(inplace.as_ptr(), inplace.as_mut_ptr()),
+            MemorySafetyProof::ProvedZeroOob
+        );
+        let in_n = f(inplace.as_ptr(), inplace.as_mut_ptr(), inplace.len(), 0);
+        let expected_vec: Vec<i64> = data.iter().copied().filter(|&v| v > 0).collect();
+        assert_eq!(&inplace[..in_n], expected_vec.as_slice());
+    }
+
+    #[test]
+    fn test_arm64_neon_codegen_elf_and_emulator() {
+        use noema::arm64::emulate_arm64;
+
+        let mut rng = Rng64(0xA464_9E09_CAFE_BABE);
+        // 1. Verify ALL key scalar kernels (including NEON PopCnt, BIC AndNot, UMULH, CSEL, RORV)
+        let scalar_cases: Vec<(&str, Graph)> = vec![
+            ("clear_lsb", superoptimize(&build_ref_clear_lsb(), CostModel::default()).0),
+            ("is_pow2", superoptimize(&build_ref_is_pow2(), CostModel::default()).0),
+            ("bit_parity_neon", superoptimize(&build_ref_bit_parity(), CostModel::default()).0),
+            ("masked_blend_bic", superoptimize(&build_ref_masked_blend(), CostModel::default()).0),
+            ("clamp_csel", superoptimize(&build_ref_clamp(), CostModel::default()).0),
+            ("avg_u64", superoptimize(&build_ref_avg_u64(), CostModel::default()).0),
+            ("div13_mix_umulh", superoptimize(&build_naive_div13_mix().graph, CostModel::default()).0),
+        ];
+        for (name, g) in scalar_cases {
+            let prog = Program::scalar(g.clone());
+            let asm = compile_program_arm64(&prog, true).unwrap();
+            let mut mem = [0u64; 16];
+            for _ in 0..300 {
+                let a = rng.next_i64();
+                let b = rng.next_i64();
+                let c = rng.next_i64();
+                let args_i64 = &[a, b, c][..g.arity as usize];
+                let args_u64: Vec<u64> = args_i64.iter().map(|&v| v as u64).collect();
+                let got = emulate_arm64(&asm.words, &args_u64, &mut mem).unwrap() as i64;
+                let exp = eval_scalar(&g, args_i64);
+                assert_eq!(got, exp, "ARM64 machine-code mismatch on {name} for args={args_i64:?}");
+            }
+            // Verify real ELF64 EM_AARCH64 (183) object header
+            let elf = emit_arm64_elf64_obj(&format!("noema_{name}"), &prog).unwrap();
+            assert_eq!(&elf[0..4], b"\x7FELF");
+            assert_eq!(u16::from_le_bytes([elf[18], elf[19]]), 183); // EM_AARCH64
+        }
+
+        // 2. Verify InPlaceTuple sort4 compiled to real ARM64 LDR/CMP/CSEL/STR machine code!
+        let sort4_rep = synthesize_sort_network(4, 5, 0xA1FA_0004);
+        let sort4_prog = Program::in_place_tuple(4, sort4_rep.graph);
+        let asm = compile_program_arm64(&sort4_prog, false).unwrap();
+        for _ in 0..200 {
+            let mut arr = [rng.next_i64(), rng.next_i64(), rng.next_i64(), rng.next_i64()];
+            let mut mem = [arr[0] as u64, arr[1] as u64, arr[2] as u64, arr[3] as u64];
+            emulate_arm64(&asm.words, &[0], &mut mem).unwrap();
+            arr.sort_unstable();
+            let got = [mem[0] as i64, mem[1] as i64, mem[2] as i64, mem[3] as i64];
+            assert_eq!(got, arr, "ARM64 sort4 mismatch!");
+        }
+    }
+
+    #[test]
+    fn test_vulkan_spirv_codegen_and_live_gpu_if_available() {
+        use noema::spirv::SPIRV_MAGIC;
+
+        // Build fused f32 AI normalization + ReLU kernel
+        let mut g = Graph::new(2);
+        let x = g.arg(0);
+        let p0 = g.arg(1);
+        let half = g.fc(0.5);
+        let eps = g.fc(1e-4);
+        let zero = g.fc(0.0);
+        let xp = g.add(Op::FMul(x, p0));
+        let num = g.add(Op::FAdd(xp, half));
+        let xx = g.add(Op::FMul(x, x));
+        let xxe = g.add(Op::FAdd(xx, eps));
+        let den = g.add(Op::FSqrt(xxe));
+        let q = g.add(Op::FDiv(num, den));
+        let out = g.add(Op::FMax(q, zero));
+        g.set_output(out);
+
+        let prog = Program::array_map_f32(LoopSchedule::default(), g.fuse_f32_fma());
+        let spv_words = compile_array_map_f32_spirv(&prog).unwrap();
+        assert_eq!(spv_words[0], SPIRV_MAGIC);
+        assert!(spv_words.len() > 60);
+
+        // If a Vulkan GPU driver is present (e.g., RTX 4070 Ti via vulkan-1.dll!),
+        // compile & EXECUTE the raw SPIR-V binary LIVE on the Vulkan GPU and verify bit-exact parity!
+        let Ok(vk) = VulkanComputeRuntime::try_init() else {
+            return;
+        };
+        let n = 65_536usize;
+        let input: Vec<f32> = (0..n).map(|i| ((i % 2000) as f32 - 1000.0) * 0.013).collect();
+        let scale = 1.75f32;
+        let vk_out = vk.run_spirv_map_f32(&spv_words, &input, scale).unwrap();
+        let mut cpu_out = vec![0.0f32; n];
+        eval_map_f32(&prog, &input, &mut cpu_out, scale);
+        for i in 0..n {
+            assert!(
+                (vk_out[i] - cpu_out[i]).abs() <= 1e-5,
+                "Live Vulkan SPIR-V GPU mismatch at {i}: vk={} cpu={}",
+                vk_out[i],
+                cpu_out[i]
+            );
+        }
+        println!("  [VULKAN SPIR-V LIVE OK] Verified 65,536 f32 elements on `{}`!", vk.device_name);
     }
 }

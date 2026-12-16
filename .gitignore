@@ -1,5 +1,7 @@
 /target
 /artifacts
+/.noema_cache
+__pycache__/
 *.pdb
 .DS_Store
 Thumbs.db

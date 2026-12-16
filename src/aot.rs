@@ -441,6 +441,12 @@ pub fn emit_c_header(kernels: &[ExportedKernel]) -> String {
             ProgramKind::DotI8 { .. } => {
                 format!("int64_t {}(const int8_t* a, const int8_t* b, size_t len);", k.symbol)
             }
+            ProgramKind::ArrayMapF32 { .. } => {
+                format!("void {}(const float* in_ptr, float* out_ptr, size_t len, float p0);", k.symbol)
+            }
+            ProgramKind::ArrayFilter { .. } => {
+                format!("size_t {}(const int64_t* in_ptr, int64_t* out_ptr, size_t len, int64_t p0);", k.symbol)
+            }
         };
         s.push_str(&sig);
         s.push('\n');
@@ -491,6 +497,20 @@ pub fn emit_python_bindings(lib_filename: &str, kernels: &[ExportedKernel]) -> S
                 s.push_str(&format!(
                     "lib.{sym}.argtypes = [ctypes.POINTER(ctypes.c_int8), ctypes.POINTER(ctypes.c_int8), ctypes.c_size_t]\n\
                      lib.{sym}.restype = ctypes.c_int64\n",
+                    sym = k.symbol
+                ));
+            }
+            ProgramKind::ArrayMapF32 { .. } => {
+                s.push_str(&format!(
+                    "lib.{sym}.argtypes = [ctypes.POINTER(ctypes.c_float), ctypes.POINTER(ctypes.c_float), ctypes.c_size_t, ctypes.c_float]\n\
+                     lib.{sym}.restype = None\n",
+                    sym = k.symbol
+                ));
+            }
+            ProgramKind::ArrayFilter { .. } => {
+                s.push_str(&format!(
+                    "lib.{sym}.argtypes = [ctypes.POINTER(ctypes.c_int64), ctypes.POINTER(ctypes.c_int64), ctypes.c_size_t, ctypes.c_int64]\n\
+                     lib.{sym}.restype = ctypes.c_size_t\n",
                     sym = k.symbol
                 ));
             }

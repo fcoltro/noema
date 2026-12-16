@@ -1,4 +1,4 @@
-# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.3)
+# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.4)
 
 This document formally specifies the **`.nma`** non-text binary program wire format, the **128-bit Merkle content addressing** scheme, the **`.nmap`** neural policy weight format, and the **`.nmac`** Boundary Contract DSL.
 
@@ -26,6 +26,8 @@ A `.nma` file is a self-contained, little-endian binary graph encoding zero text
 | `0x04` | `ArrayScan` | `Schedule` | `int64_t f(const int64_t* ptr, size_t len, int64_t init, int64_t p0)` |
 | `0x05` | `ByteScan` | `mode: u8`, `Schedule` | `int64_t f(const uint8_t* ptr, size_t len, uint64_t param)` |
 | `0x06` | `DotI8` | `Schedule` | `int64_t f(const int8_t* a, const int8_t* b, size_t len)` |
+| `0x07` | `ArrayMapF32` | `Schedule` | `void f(const float* in, float* out, size_t len, float p0)` |
+| `0x08` | `ArrayFilter` | `Schedule` | `size_t f(const int64_t* in, int64_t* out, size_t len, int64_t p0)` |
 
 - `CombineOp`: `0=Add`, `1=Xor`, `2=MinS`, `3=MaxS`, `4=BitOr`, `5=BitAnd`.
 - `ByteScanKind`: `0=IsAscii`, `1=CountByte`, `2=CountJsonStructural`.
@@ -55,6 +57,7 @@ A `.nma` file is a self-contained, little-endian binary graph encoding zero text
 | `0x10`–`0x1E` | Binary ALU / Bitwise | `0x10 Add`, `0x11 Sub`, `0x12 Mul`, `0x13 MulHiU`, `0x14 UDiv`, `0x15 URem`, `0x16 And`, `0x17 Or`, `0x18 Xor`, `0x19 AndNot`, `0x1A Shl`, `0x1B ShrU`, `0x1C ShrS`, `0x1D Rol`, `0x1E Ror` |
 | `0x20`–`0x29` | Branchless Cmp / Extrema | `0x20 Eq`, `0x21 Ne`, `0x22 LtS`, `0x23 LeS`, `0x24 LtU`, `0x25 LeU`, `0x26 MinS`, `0x27 MaxS`, `0x28 MinU`, `0x29 MaxU` |
 | `0x30` | Ternary | `0x30 Select(cond, then, else)` |
+| `0x40`–`0x4A` | IEEE-754 `f32` / FMA | `0x40 FConst(u32 LE)`, `0x41 FNeg`, `0x42 FAbs`, `0x43 FSqrt`, `0x44 FAdd`, `0x45 FSub`, `0x46 FMul`, `0x47 FDiv`, `0x48 FMin`, `0x49 FMax`, `0x4A FFma(a, b, c)` |
 | `0x80`–`0xFD` | DreamCoder Learned Macros | Single-byte dynamically evolved concept opcodes (`id = byte - 0x80`), followed by `argc: u8` + `argc` De Bruijn deltas |
 | `0xFE` | Extended Learned Macro | `0xFE`, `id: ULEB128`, `argc: u8`, `argc` De Bruijn deltas |
 
@@ -92,12 +95,12 @@ Supported kinds:
 
 ---
 
-## 5. Heterogeneous Multi-Target Lowering (x86-64 AVX2 + NVIDIA PTX GPU)
-Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution schedules, a single `.nma` binary compiles simultaneously to:
-1. **x86-64 / BMI1 / BMI2 / AVX2** (single-core or multi-core via `std::thread::scope`) for low-latency CPU execution and zero-linker `.dll`/`.obj`/`.o` AOT libraries.
-2. **NVIDIA PTX 7.8 (`sm_89` / `sm_XY`)** JIT-compiled directly to native GPU SASS by `nvcuda.dll` / `libcuda.so.1` (zero CUDA SDK required):
-   - `ArrayFold` → grid-stride parallel threads + unrolled power-of-2 shared-memory tree reduction
-   - `ByteScan` → coalesced 32-bit SWAR (`popc.b32`) across warps
-   - `DotI8` → `dp4a.s32.s32` with overflow-safe 64-bit widening
-   - `GemmI8` → bank-conflict-free 16×16 shared-memory tiled (padded stride-17) `dp4a.s32.s32`
-3. **Simultaneous Hybrid CPU + GPU Co-Execution**: associative reductions/scans partition Host-RAM slices across multi-core CPU AVX2 (`[0..split]`) and an async pinned-DMA CUDA stream (`[split..N]`), merging partial results bit-for-bit.
+## 5. Multi-Target Backend Lowering & `.nmam` Merkle Modules
+Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution schedules, a single `.nma` binary compiles simultaneously to 4 targets:
+1. **x86-64 / BMI1 / BMI2 / AVX2 / FMA3** (single-core, multi-core, zero-linker PE32+ `.dll`/`.obj`/`.o`, branchless statically-proved `ArrayFilter`, fused `ArrayMapF32`).
+2. **ARM64 / AArch64 + NEON** (`EM_AARCH64 = 183` ELF64 `.o`, native `BIC`, `UMULH`, `CSEL`, NEON `CNT+ADDV` popcount).
+3. **NVIDIA PTX 7.8 (`sm_89` / `sm_XY`)** JIT-compiled directly via `nvcuda.dll` / `libcuda.so.1`: `ArrayFold`, SWAR `ByteScan`, `dp4a` `DotI8`, fused `ArrayMapF32` (`fma.rn.f32`), 16×16 tiled `dp4a` `GemmI8`, and **4th-Gen Tensor Core `mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`** + Simultaneous Hybrid CPU+GPU Co-Execution.
+4. **Cross-Vendor Khronos Vulkan SPIR-V 1.0 (`0x07230203`)** binary `.spv` compute shaders executed live via `vulkan-1.dll` / `libvulkan.so.1` across AMD, Intel, Apple, and NVIDIA GPUs.
+
+### `.nmam` Merkle-Linked Multi-Function Module Format
+- Magic: `4E 4D 41 4D` (`"NMAM"`), version `0x01`, `prog_count: u32`, followed by deterministically sorted `(Hash128, byte_len: u32, .nma payload)` entries (tamper-verified on decode) and optional `(alias_utf8, Hash128)` export entries.

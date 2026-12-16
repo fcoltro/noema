@@ -1,4 +1,6 @@
-use crate::ir::{Graph, Op};
+use std::collections::HashMap;
+
+use crate::ir::{Graph, Hash128, Op};
 
 /// Literal encoding: positive lit = 2*var, negative lit = 2*var + 1.
 pub type Lit = u32;
@@ -364,6 +366,11 @@ pub struct BvBuilder {
     pub solver: CdclSolver,
     pub lit_true: Lit,
     pub lit_false: Lit,
+    merkle_cache: HashMap<Hash128, (Bv64, Option<i64>)>,
+    and_cache: HashMap<(Lit, Lit), Lit>,
+    or_cache: HashMap<(Lit, Lit), Lit>,
+    xor_cache: HashMap<(Lit, Lit), Lit>,
+    mux_cache: HashMap<(Lit, Lit, Lit), Lit>,
 }
 
 pub type Bv64 = [Lit; 64];
@@ -379,6 +386,11 @@ impl BvBuilder {
             solver,
             lit_true,
             lit_false,
+            merkle_cache: HashMap::new(),
+            and_cache: HashMap::new(),
+            or_cache: HashMap::new(),
+            xor_cache: HashMap::new(),
+            mux_cache: HashMap::new(),
         }
     }
 
@@ -412,10 +424,15 @@ impl BvBuilder {
         if b == self.lit_true || a == b {
             return a;
         }
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&z) = self.and_cache.get(&key) {
+            return z;
+        }
         let z = pos(self.solver.new_var());
         self.solver.add_clause(vec![neg(a), neg(b), z]);
         self.solver.add_clause(vec![a, neg(z)]);
         self.solver.add_clause(vec![b, neg(z)]);
+        self.and_cache.insert(key, z);
         z
     }
 
@@ -429,10 +446,15 @@ impl BvBuilder {
         if b == self.lit_false || a == b {
             return a;
         }
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&z) = self.or_cache.get(&key) {
+            return z;
+        }
         let z = pos(self.solver.new_var());
         self.solver.add_clause(vec![a, b, neg(z)]);
         self.solver.add_clause(vec![neg(a), z]);
         self.solver.add_clause(vec![neg(b), z]);
+        self.or_cache.insert(key, z);
         z
     }
 
@@ -455,11 +477,16 @@ impl BvBuilder {
         if a == neg(b) {
             return self.lit_true;
         }
+        let key = if a < b { (a, b) } else { (b, a) };
+        if let Some(&z) = self.xor_cache.get(&key) {
+            return z;
+        }
         let z = pos(self.solver.new_var());
         self.solver.add_clause(vec![neg(a), neg(b), neg(z)]);
         self.solver.add_clause(vec![a, b, neg(z)]);
         self.solver.add_clause(vec![a, neg(b), z]);
         self.solver.add_clause(vec![neg(a), b, z]);
+        self.xor_cache.insert(key, z);
         z
     }
 
@@ -479,6 +506,10 @@ impl BvBuilder {
         if t == self.lit_false && e == self.lit_true {
             return neg(s);
         }
+        let key = (s, t, e);
+        if let Some(&z) = self.mux_cache.get(&key) {
+            return z;
+        }
         let z = pos(self.solver.new_var());
         self.solver.add_clause(vec![neg(s), neg(t), z]);
         self.solver.add_clause(vec![neg(s), t, neg(z)]);
@@ -486,6 +517,7 @@ impl BvBuilder {
         self.solver.add_clause(vec![s, e, neg(z)]);
         self.solver.add_clause(vec![neg(t), neg(e), z]);
         self.solver.add_clause(vec![t, e, neg(z)]);
+        self.mux_cache.insert(key, z);
         z
     }
 
@@ -734,7 +766,13 @@ impl BvBuilder {
         let mut vals: Vec<Bv64> = Vec::with_capacity(g.nodes.len());
         let mut const_vals: Vec<Option<i64>> = Vec::with_capacity(g.nodes.len());
 
-        for op in &g.nodes {
+        for (i, op) in g.nodes.iter().enumerate() {
+            let h = g.hashes[i];
+            if let Some(&(cached_bv, cached_c)) = self.merkle_cache.get(&h) {
+                vals.push(cached_bv);
+                const_vals.push(cached_c);
+                continue;
+            }
             let (bv, cval) = match op {
                 Op::Arg(i) => (arg_bvs[*i as usize], None),
                 Op::Const(v) => (self.const_bv(*v as u64), Some(*v)),
@@ -851,7 +889,10 @@ impl BvBuilder {
                     (self.bv_mux(cond, &vals[*a as usize], &vals[*b as usize]), None)
                 }
                 Op::Macro { .. } => return None,
+                _ if op.is_float() => return None,
+                _ => return None,
             };
+            self.merkle_cache.insert(h, (bv, cval));
             vals.push(bv);
             const_vals.push(cval);
         }

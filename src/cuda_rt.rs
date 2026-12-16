@@ -576,6 +576,9 @@ pub struct CudaKernel<'a> {
     pub ptx_bytes: usize,
 }
 
+unsafe impl Send for CudaKernel<'_> {}
+unsafe impl Sync for CudaKernel<'_> {}
+
 impl CudaKernel<'_> {
     pub fn launch(
         &self,

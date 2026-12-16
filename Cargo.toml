@@ -1,10 +1,10 @@
 [package]
 name = "noema"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/fcoltro/noema"
-description = "NOEMA: A Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph Superoptimizer, RL Policy & Heterogeneous x86-64/AVX2 + NVIDIA PTX GPU Compiler"
+description = "NOEMA: Zero-dependency Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph Superoptimizer, RL Policy & Multi-Target x86-64/ARM64 + CUDA Tensor Core / Vulkan SPIR-V Compiler"
 
 [profile.release]
 opt-level = 3

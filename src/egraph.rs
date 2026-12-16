@@ -624,6 +624,7 @@ impl EGraph {
                 Op::MaxU(a, b) => ENode::MaxU(m(a), m(b)),
                 Op::Select(c, a, b) => ENode::Select(m(c), m(a), m(b)),
                 Op::Macro { .. } => panic!("expand macros before E-Graph saturation"),
+                _ => panic!("f32 ops use Graph::fuse_f32_fma() rather than integer E-Graph"),
             };
             let eid = self.add(enode);
             map.push(eid);

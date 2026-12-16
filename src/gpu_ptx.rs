@@ -168,6 +168,7 @@ fn emit_ptx_dag_body(g: &Graph, arg_regs: &[&str], out: &mut String) -> usize {
                 out.push_str(&format!("    setp.ne.u64 %p0, %v{c}, 0;\n    selp.b64 {d}, %v{a}, %v{b}, %p0;\n"));
             }
             Op::Macro { .. } => panic!("expand macros before PTX compilation"),
+            _ => panic!("float op encountered in integer PTX emit_ptx_dag_body"),
         }
     }
     g.outputs[0] as usize
@@ -187,6 +188,7 @@ fn ptx_combine_inst(op: CombineOp, dst: &str, a: &str, b: &str) -> String {
 /// Compile ANY NOEMA `ArrayFold` `.nma` program straight into native NVIDIA PTX!
 /// Uses grid-stride parallelism + shared-memory tree reduction across all GPU SMs!
 pub fn compile_array_fold_ptx(prog: &Program, sm_target: &str, block_threads: u32) -> Result<String, String> {
+    prog.validate()?;
     let ProgramKind::ArrayFold { combine, .. } = &prog.kind else {
         return Err("expected ArrayFold program".into());
     };
@@ -651,5 +653,280 @@ pub fn compile_gemm_i8_ptx(sm_target: &str) -> String {
              ret;\n\
          }\n",
     );
+    ptx
+}
+
+/// Compile ANY fused `ArrayMapF32` `.nma` binary graph straight into native NVIDIA PTX (`fma.rn.f32`)!
+pub fn compile_array_map_f32_ptx(prog: &Program, sm_target: &str) -> Result<String, String> {
+    prog.validate()?;
+    let ProgramKind::ArrayMapF32 { .. } = &prog.kind else {
+        return Err("expected ArrayMapF32 program".into());
+    };
+    let g = prog.graph.compact();
+    let n_v = g.nodes.len() + 1;
+
+    let mut ptx = format!(
+        ".version 7.8\n\
+         .target {sm_target}\n\
+         .address_size 64\n\n\
+         .visible .entry noema_gpu_map_f32(\n\
+             .param .u64 p_in,\n\
+             .param .u64 p_out,\n\
+             .param .u64 p_len,\n\
+             .param .f32 p_p0\n\
+         )\n\
+         {{\n\
+             .reg .u32 %r_tid, %r_ctaid, %r_ntid, %r_nctaid, %sidx, %stride32;\n\
+             .reg .u64 %pin, %pout, %len, %idx, %stride, %off, %ain, %aout;\n\
+             .reg .f32 %elem, %arg_p0, %fv<{n_v}>;\n\
+             .reg .pred %ploop;\n\n\
+             ld.param.u64 %pin, [p_in];\n\
+             ld.param.u64 %pout, [p_out];\n\
+             ld.param.u64 %len, [p_len];\n\
+             ld.param.f32 %arg_p0, [p_p0];\n\n\
+             mov.u32 %r_tid, %tid.x;\n\
+             mov.u32 %r_ctaid, %ctaid.x;\n\
+             mov.u32 %r_ntid, %ntid.x;\n\
+             mov.u32 %r_nctaid, %nctaid.x;\n\
+             mad.lo.u32 %sidx, %r_ctaid, %r_ntid, %r_tid;\n\
+             mul.lo.u32 %stride32, %r_ntid, %r_nctaid;\n\
+             cvt.u64.u32 %idx, %sidx;\n\
+             cvt.u64.u32 %stride, %stride32;\n\n\
+         L_LOOP:\n\
+             setp.ge.u64 %ploop, %idx, %len;\n\
+             @%ploop bra L_EXIT;\n\
+             shl.b64 %off, %idx, 2;\n\
+             add.u64 %ain, %pin, %off;\n\
+             add.u64 %aout, %pout, %off;\n\
+             ld.global.f32 %elem, [%ain];\n"
+    );
+
+    for (i, op) in g.nodes.iter().enumerate() {
+        let d = format!("%fv{i}");
+        match *op {
+            Op::Arg(0) => ptx.push_str(&format!("    mov.f32 {d}, %elem;\n")),
+            Op::Arg(1) => ptx.push_str(&format!("    mov.f32 {d}, %arg_p0;\n")),
+            Op::FConst(bits) => ptx.push_str(&format!("    mov.b32 {d}, 0x{bits:08x};\n")),
+            Op::FNeg(a) => ptx.push_str(&format!("    neg.f32 {d}, %fv{a};\n")),
+            Op::FAbs(a) => ptx.push_str(&format!("    abs.f32 {d}, %fv{a};\n")),
+            Op::FSqrt(a) => ptx.push_str(&format!("    sqrt.rn.f32 {d}, %fv{a};\n")),
+            Op::FAdd(a, b) => ptx.push_str(&format!("    add.f32 {d}, %fv{a}, %fv{b};\n")),
+            Op::FSub(a, b) => ptx.push_str(&format!("    sub.f32 {d}, %fv{a}, %fv{b};\n")),
+            Op::FMul(a, b) => ptx.push_str(&format!("    mul.f32 {d}, %fv{a}, %fv{b};\n")),
+            Op::FDiv(a, b) => ptx.push_str(&format!("    div.rn.f32 {d}, %fv{a}, %fv{b};\n")),
+            Op::FMin(a, b) => ptx.push_str(&format!("    min.f32 {d}, %fv{a}, %fv{b};\n")),
+            Op::FMax(a, b) => ptx.push_str(&format!("    max.f32 {d}, %fv{a}, %fv{b};\n")),
+            Op::FFma(a, b, c) => {
+                ptx.push_str(&format!("    fma.rn.f32 {d}, %fv{a}, %fv{b}, %fv{c};\n"));
+            }
+            _ => return Err(format!("unsupported op {:?} in ArrayMapF32 PTX", op)),
+        }
+    }
+    let out_node = g.outputs[0] as usize;
+    ptx.push_str(&format!(
+        "    st.global.f32 [%aout], %fv{out_node};\n\
+             add.u64 %idx, %idx, %stride;\n\
+             bra L_LOOP;\n\
+         L_EXIT:\n\
+             ret;\n\
+         }}\n"
+    ));
+    Ok(ptx)
+}
+
+/// Compile Quantized AI Linear Layer Projection (`GemmI8`: `C[M, N] = W[M, K] * X[N, K]^T`)
+/// directly onto **NVIDIA Ampere/Ada Tensor Cores** using warp-level
+/// **`mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32`** PTX instructions!
+/// - Block = 4 warps (128 threads) computing a 64x32 output tile
+/// - Each warp executes 4 Tensor Core MMAs per K=32 tile (16,384 int8 MACs/warp/step!)
+/// - Bank-conflict-free stride-9 shared memory staging (`smW[576]`, `smX[288]`)
+/// - Arbitrary M, N, K4 edge-safe (zero external crates, zero CUDA SDK!)
+pub fn compile_gemm_i8_tensorcore_ptx(sm_target: &str) -> String {
+    let mut ptx = format!(
+        ".version 7.8\n\
+         .target {sm_target}\n\
+         .address_size 64\n\n\
+         .visible .entry noema_gpu_gemm_i8_tc(\n\
+             .param .u64 p_w,\n\
+             .param .u64 p_x,\n\
+             .param .u64 p_out,\n\
+             .param .u32 p_m,\n\
+             .param .u32 p_n,\n\
+             .param .u32 p_k4\n\
+         )\n\
+         {{\n\
+             .shared .align 4 .b32 smW[576];\n\
+             .shared .align 4 .b32 smX[288];\n\
+             .reg .u32 %r_tid, %r_ctaid, %m, %n, %k4, %grid_n, %bx, %by, %bm, %bn;\n\
+             .reg .u32 %warp_id, %lane, %wy, %wx, %gid, %tg, %ld_tx, %ld_ty, %kt, %kidx, %rc, %sm_i;\n\
+             .reg .u32 %wm0, %wn0, %out_r, %out_c;\n\
+             .reg .b32 %tmp_ld, %a0, %a1, %a2, %a3, %a4, %a5, %a6, %a7, %b0, %b1, %b2, %b3;\n\
+             .reg .s32 %c00_0, %c00_1, %c00_2, %c00_3, %c01_0, %c01_1, %c01_2, %c01_3;\n\
+             .reg .s32 %c10_0, %c10_1, %c10_2, %c10_3, %c11_0, %c11_1, %c11_2, %c11_3;\n\
+             .reg .u64 %pw, %px, %pout, %smW_base, %smX_base, %smW_ld, %smX_ld, %smW_frag, %smX_frag, %g_off, %g_addr, %tmp64;\n\
+             .reg .s64 %sum64;\n\
+             .reg .pred %p_kt, %p_k, %p_rc, %p_ok, %p_r, %p_c;\n\n\
+             ld.param.u64 %pw, [p_w];\n\
+             ld.param.u64 %px, [p_x];\n\
+             ld.param.u64 %pout, [p_out];\n\
+             ld.param.u32 %m, [p_m];\n\
+             ld.param.u32 %n, [p_n];\n\
+             ld.param.u32 %k4, [p_k4];\n\n\
+             mov.u32 %r_tid, %tid.x;\n\
+             mov.u32 %r_ctaid, %ctaid.x;\n\
+             add.u32 %grid_n, %n, 31;\n\
+             shr.u32 %grid_n, %grid_n, 5;\n\
+             div.u32 %by, %r_ctaid, %grid_n;\n\
+             rem.u32 %bx, %r_ctaid, %grid_n;\n\
+             shl.b32 %bm, %by, 6;\n\
+             shl.b32 %bn, %bx, 5;\n\n\
+             and.b32 %ld_tx, %r_tid, 7;\n\
+             shr.u32 %ld_ty, %r_tid, 3;\n\
+             shr.u32 %warp_id, %r_tid, 5;\n\
+             and.b32 %lane, %r_tid, 31;\n\
+             shr.u32 %wy, %warp_id, 1;\n\
+             and.b32 %wx, %warp_id, 1;\n\
+             shr.u32 %gid, %lane, 2;\n\
+             and.b32 %tg, %lane, 3;\n\n\
+             mov.u64 %smW_base, smW;\n\
+             mov.u64 %smX_base, smX;\n\
+             mad.lo.u32 %sm_i, %ld_ty, 9, %ld_tx;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smW_ld, %smW_base, %tmp64;\n\
+             add.u64 %smX_ld, %smX_base, %tmp64;\n\n\
+             shl.b32 %wm0, %wy, 5;\n\
+             add.u32 %sm_i, %wm0, %gid;\n\
+             mad.lo.u32 %sm_i, %sm_i, 9, %tg;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smW_frag, %smW_base, %tmp64;\n\n\
+             shl.b32 %wn0, %wx, 4;\n\
+             add.u32 %sm_i, %wn0, %gid;\n\
+             mad.lo.u32 %sm_i, %sm_i, 9, %tg;\n\
+             cvt.u64.u32 %tmp64, %sm_i;\n\
+             shl.b64 %tmp64, %tmp64, 2;\n\
+             add.u64 %smX_frag, %smX_base, %tmp64;\n\n\
+             mov.s32 %c00_0, 0; mov.s32 %c00_1, 0; mov.s32 %c00_2, 0; mov.s32 %c00_3, 0;\n\
+             mov.s32 %c01_0, 0; mov.s32 %c01_1, 0; mov.s32 %c01_2, 0; mov.s32 %c01_3, 0;\n\
+             mov.s32 %c10_0, 0; mov.s32 %c10_1, 0; mov.s32 %c10_2, 0; mov.s32 %c10_3, 0;\n\
+             mov.s32 %c11_0, 0; mov.s32 %c11_1, 0; mov.s32 %c11_2, 0; mov.s32 %c11_3, 0;\n\
+             mov.u32 %kt, 0;\n\n\
+         L_KT:\n\
+             setp.ge.u32 %p_kt, %kt, %k4;\n\
+             @%p_kt bra L_DONE;\n\
+             add.u32 %kidx, %kt, %ld_tx;\n\
+             setp.lt.u32 %p_k, %kidx, %k4;\n"
+    );
+
+    // 4 unrolled coalesced loads into smW (64 rows x 8 int32 words = 64 x 32 int8)
+    for (idx, r_off) in [0u32, 16, 32, 48].iter().enumerate() {
+        let sm_byte = r_off * 9 * 4;
+        ptx.push_str(&format!(
+            "    add.u32 %rc, %bm, %ld_ty;\n\
+                 add.u32 %rc, %rc, {r_off};\n\
+                 setp.lt.u32 %p_rc, %rc, %m;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 mov.b32 %tmp_ld, 0;\n\
+                 @!%p_ok bra L_SW{idx};\n\
+                 mul.wide.u32 %g_off, %rc, %k4;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %pw, %g_off;\n\
+                 ld.global.b32 %tmp_ld, [%g_addr];\n\
+             L_SW{idx}:\n\
+                 st.shared.b32 [%smW_ld+{sm_byte}], %tmp_ld;\n"
+        ));
+    }
+
+    // 2 unrolled coalesced loads into smX (32 cols x 8 int32 words = 32 x 32 int8)
+    for (idx, c_off) in [0u32, 16].iter().enumerate() {
+        let sm_byte = c_off * 9 * 4;
+        ptx.push_str(&format!(
+            "    add.u32 %rc, %bn, %ld_ty;\n\
+                 add.u32 %rc, %rc, {c_off};\n\
+                 setp.lt.u32 %p_rc, %rc, %n;\n\
+                 and.pred %p_ok, %p_rc, %p_k;\n\
+                 mov.b32 %tmp_ld, 0;\n\
+                 @!%p_ok bra L_SX{idx};\n\
+                 mul.wide.u32 %g_off, %rc, %k4;\n\
+                 cvt.u64.u32 %tmp64, %kidx;\n\
+                 add.u64 %g_off, %g_off, %tmp64;\n\
+                 shl.b64 %g_off, %g_off, 2;\n\
+                 add.u64 %g_addr, %px, %g_off;\n\
+                 ld.global.b32 %tmp_ld, [%g_addr];\n\
+             L_SX{idx}:\n\
+                 st.shared.b32 [%smX_ld+{sm_byte}], %tmp_ld;\n"
+        ));
+    }
+
+    // Tensor Core warp-level MMA: 12 shared loads -> 4x mma.sync.aligned.m16n8k32 (16,384 int8 MACs/warp!)
+    ptx.push_str(
+        "    bar.sync 0;\n\
+             ld.shared.b32 %a0, [%smW_frag+0];\n\
+             ld.shared.b32 %a1, [%smW_frag+288];\n\
+             ld.shared.b32 %a2, [%smW_frag+16];\n\
+             ld.shared.b32 %a3, [%smW_frag+304];\n\
+             ld.shared.b32 %a4, [%smW_frag+576];\n\
+             ld.shared.b32 %a5, [%smW_frag+864];\n\
+             ld.shared.b32 %a6, [%smW_frag+592];\n\
+             ld.shared.b32 %a7, [%smW_frag+880];\n\
+             ld.shared.b32 %b0, [%smX_frag+0];\n\
+             ld.shared.b32 %b1, [%smX_frag+16];\n\
+             ld.shared.b32 %b2, [%smX_frag+288];\n\
+             ld.shared.b32 %b3, [%smX_frag+304];\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c00_0,%c00_1,%c00_2,%c00_3}, {%a0,%a1,%a2,%a3}, {%b0,%b1}, {%c00_0,%c00_1,%c00_2,%c00_3};\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c01_0,%c01_1,%c01_2,%c01_3}, {%a0,%a1,%a2,%a3}, {%b2,%b3}, {%c01_0,%c01_1,%c01_2,%c01_3};\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c10_0,%c10_1,%c10_2,%c10_3}, {%a4,%a5,%a6,%a7}, {%b0,%b1}, {%c10_0,%c10_1,%c10_2,%c10_3};\n\
+             mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%c11_0,%c11_1,%c11_2,%c11_3}, {%a4,%a5,%a6,%a7}, {%b2,%b3}, {%c11_0,%c11_1,%c11_2,%c11_3};\n\
+             bar.sync 0;\n\
+             add.u32 %kt, %kt, 8;\n\
+             bra L_KT;\n\n\
+         L_DONE:\n",
+    );
+
+    // Emit bounds-guarded global s64 stores for all 16 output accumulators per thread!
+    let quads = [
+        (0u32, 0u32, ["%c00_0", "%c00_1", "%c00_2", "%c00_3"]),
+        (0u32, 8u32, ["%c01_0", "%c01_1", "%c01_2", "%c01_3"]),
+        (16u32, 0u32, ["%c10_0", "%c10_1", "%c10_2", "%c10_3"]),
+        (16u32, 8u32, ["%c11_0", "%c11_1", "%c11_2", "%c11_3"]),
+    ];
+    let mut lbl = 0u32;
+    for (m_off, n_off, regs) in quads {
+        let entries = [
+            (m_off, n_off, regs[0], 0u32),
+            (m_off, n_off, regs[1], 1u32),
+            (m_off + 8, n_off, regs[2], 0u32),
+            (m_off + 8, n_off, regs[3], 1u32),
+        ];
+        for (ro, no, reg, col_add) in entries {
+            lbl += 1;
+            ptx.push_str(&format!(
+                "    add.u32 %out_r, %bm, %wm0;\n\
+                     add.u32 %out_r, %out_r, %gid;\n\
+                     add.u32 %out_r, %out_r, {ro};\n\
+                     shl.b32 %out_c, %tg, 1;\n\
+                     add.u32 %out_c, %out_c, %bn;\n\
+                     add.u32 %out_c, %out_c, %wn0;\n\
+                     add.u32 %out_c, %out_c, {};\n\
+                     setp.lt.u32 %p_r, %out_r, %m;\n\
+                     setp.lt.u32 %p_c, %out_c, %n;\n\
+                     and.pred %p_ok, %p_r, %p_c;\n\
+                     @!%p_ok bra L_ST_{lbl};\n\
+                     cvt.s64.s32 %sum64, {reg};\n\
+                     mul.wide.u32 %g_off, %out_r, %n;\n\
+                     cvt.u64.u32 %tmp64, %out_c;\n\
+                     add.u64 %g_off, %g_off, %tmp64;\n\
+                     shl.b64 %g_off, %g_off, 3;\n\
+                     add.u64 %g_addr, %pout, %g_off;\n\
+                     st.global.s64 [%g_addr], %sum64;\n\
+                 L_ST_{lbl}:\n",
+                no + col_add
+            ));
+        }
+    }
+    ptx.push_str("    ret;\n}\n");
     ptx
 }

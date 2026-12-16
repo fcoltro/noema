@@ -80,6 +80,10 @@ pub fn eval_graph(g: &Graph, args: &[i64]) -> Vec<i64> {
             Op::Macro { .. } => {
                 panic!("Macro op must be expanded via ConceptLibrary before evaluation")
             }
+            _ if op.is_float() => {
+                panic!("Use eval_f32_graph / eval_map_f32 for f32 floating-point graphs")
+            }
+            _ => unreachable!(),
         };
     }
     g.outputs.iter().map(|&id| vals[id as usize]).collect()
@@ -108,4 +112,45 @@ pub fn eval_array_program(prog: &Program, data: &[i64], p0: i64, p1: i64) -> i64
         }
         _ => panic!("not an array program"),
     }
+}
+
+/// Reference semantics interpreter for IEEE-754 `f32` NOEMA DAGs (exact hardware FMA semantics).
+pub fn eval_f32_graph(g: &Graph, args: &[f32]) -> f32 {
+    let mut vals = vec![0.0f32; g.nodes.len()];
+    for (i, op) in g.nodes.iter().enumerate() {
+        vals[i] = match *op {
+            Op::Arg(idx) => *args.get(idx as usize).unwrap_or(&0.0),
+            Op::FConst(bits) => f32::from_bits(bits),
+            Op::FNeg(a) => -vals[a as usize],
+            Op::FAbs(a) => vals[a as usize].abs(),
+            Op::FSqrt(a) => vals[a as usize].sqrt(),
+            Op::FAdd(a, b) => vals[a as usize] + vals[b as usize],
+            Op::FSub(a, b) => vals[a as usize] - vals[b as usize],
+            Op::FMul(a, b) => vals[a as usize] * vals[b as usize],
+            Op::FDiv(a, b) => vals[a as usize] / vals[b as usize],
+            Op::FMin(a, b) => vals[a as usize].min(vals[b as usize]),
+            Op::FMax(a, b) => vals[a as usize].max(vals[b as usize]),
+            Op::FFma(a, b, c) => vals[a as usize].mul_add(vals[b as usize], vals[c as usize]),
+            _ => panic!("non-f32 op {:?} inside f32 graph", op),
+        };
+    }
+    vals[g.outputs[0] as usize]
+}
+
+pub fn eval_map_f32(prog: &Program, input: &[f32], out: &mut [f32], p0: f32) {
+    for (&x, dst) in input.iter().zip(out.iter_mut()) {
+        *dst = eval_f32_graph(&prog.graph, &[x, p0]);
+    }
+}
+
+/// Reference semantics interpreter for `ArrayFilter` (returns number of elements written to `out`).
+pub fn eval_array_filter(prog: &Program, input: &[i64], out: &mut [i64], p0: i64) -> usize {
+    let mut w = 0usize;
+    for &x in input {
+        if eval_scalar(&prog.graph, &[x, p0]) != 0 {
+            out[w] = x;
+            w += 1;
+        }
+    }
+    w
 }

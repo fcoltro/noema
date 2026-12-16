@@ -1,9 +1,9 @@
-# NOEMA v0.3
+# NOEMA v0.4
 
 [![CI](https://github.com/fcoltro/noema/actions/workflows/ci.yml/badge.svg)](https://github.com/fcoltro/noema/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **NOEMA** (Ancient Greek *νόημα* — pure thought, contrasted with *λόγος* / words) is a **zero-dependency, post-human programming language, CDCL SAT prover, E-Graph superoptimizer, DreamCoder vocabulary compressor, self-play RL policy trainer, and heterogeneous x86-64/AVX2 + NVIDIA PTX GPU AOT/JIT compiler** built in Rust.
+> **NOEMA** (Ancient Greek *νόημα* — pure thought, contrasted with *λόγος* / words) is a **zero-dependency, post-human programming language, CDCL SAT prover, E-Graph superoptimizer, DreamCoder vocabulary compressor, self-play RL policy trainer, and multi-target bare-metal compiler** lowering a single `.nma` binary Merkle graph directly to **x86-64/AVX2/FMA3**, **ARM64/AArch64+NEON**, **NVIDIA CUDA PTX + Ada Tensor Cores (`mma.sync`)**, and **cross-vendor Khronos Vulkan SPIR-V 1.0**.
 
 ---
 
@@ -14,8 +14,12 @@ Human programming languages have text syntax, variable names, indentation, and p
 Inspired by AlphaZero, **NOEMA** drops human readability inside the implementation and splits software cleanly at a **Boundary Contract (`.nmac`)**:
 
 - **Outside the box (`.nmac` Boundary Contract):** Strict, machine-verifiable input/output semantics and invariants.
-- **Inside the box (`.nma` Binary Graph):** Zero keywords, zero variable names, zero parser—content-addressed 128-bit Merkle DAGs formally proved via CDCL SAT or Knuth's Zero-One Principle, superoptimized in an E-Graph, guided by a self-play RL neural policy, and compiled from the **exact same `.nma` graph** directly to **bare-metal x86-64 / BMI1 / BMI2 / AVX2 machine code** AND **native NVIDIA PTX GPU assembly (`sm_89` / `dp4a.s32.s32`)**—with **simultaneous Hybrid CPU + GPU co-execution** over zero-dependency `nvcuda.dll` / `libcuda.so.1` (no CUDA SDK required!).
-- **Zero-Linker Native Interop:** Compiles `.nma` graphs straight into standalone **Windows PE32+ `.dll`**, **COFF `.obj`**, **Linux ELF64 `.o`**, **C headers (`.h`)**, **Python `ctypes` bindings (`.py`)**, and **NVIDIA PTX (`.ptx`)**—callable from Python, C, C++, or Rust at **380x–469x Python speed** with zero external linkers or runtime dependencies.
+- **Inside the box (`.nma` Binary Graph & `.nmam` Merkle Modules):** Zero keywords, zero variable names, zero parser—content-addressed 128-bit Merkle DAGs with hardened zero-panic decoding, Merkle-hashed AIG CDCL SAT translation validation, E-Graph superoptimization, automatic FMA fusion (`f32`), statically proved zero-bounds-check `ArrayFilter`, and simultaneous lowering from the **exact same `.nma` graph** to **4 hardware targets**:
+  1. **x86-64 / BMI1 / BMI2 / AVX2 / FMA3** (W^X JIT + zero-linker PE32+ `.dll`, COFF `.obj`, ELF64 `.o`, C `.h`, Python SDK)
+  2. **ARM64 / AArch64 + NEON** (real 32-bit AAPCS64 machine code + ELF64 `EM_AARCH64` `.o`, verified via built-in AArch64 ISA emulator)
+  3. **NVIDIA CUDA PTX 7.8 + Tensor Cores (`mma.sync.aligned.m16n8k32`)** (zero CUDA SDK; live via `nvcuda.dll` / `libcuda.so.1` + simultaneous Hybrid CPU+GPU co-execution)
+  4. **Cross-Vendor Khronos Vulkan SPIR-V 1.0 (`.spv`)** (portable across AMD, Intel, Apple, NVIDIA; live compute execution via zero-dep `vulkan-1.dll` / `libvulkan.so.1`)
+- **Drop-In Rust Crate + Python SDK (`python/noema/`):** Use `noema::Engine` (with content-addressed `MerkleCache` and automatic CPU/GPU/Hybrid routing) in Rust, or `import noema; fn = noema.compile_contract(...)` directly in Python!
 
 See [SPEC.md](SPEC.md) for the complete `.nma`, `.nmac`, and `.nmap` format specification.
 
@@ -60,10 +64,16 @@ Live measured benchmarks on **Intel Core i7-12700K (12 worker threads AVX2) + NV
 
 | Workload | CPU 1T (AVX2) | CPU 12T (AVX2) | **GPU VRAM (PTX)** | GPU E2E (+PCIe) | **HYBRID (CPU+GPU)** | Honest Winner & Measured Hardware Metric |
 |---|---:|---:|---:|---:|---:|---|
-| **`div13_mix` (128 MB)** | 10.21 ms | 3.91 ms | **0.29 ms** | 5.79 ms | **3.22 ms** | **HYBRID (35% GPU)** on Host RAM (`1.21x` vs 12T CPU); **GPU VRAM: 467 GB/s** (`93%` of 504 GB/s hw peak, `35.5x` vs 1T) |
-| **`clamp_affine` (128 MB)** | 5.49 ms | 3.37 ms | **0.29 ms** | 5.79 ms | **3.10 ms** | **HYBRID (35% GPU)** on Host RAM; **GPU VRAM: 467 GB/s** (`19.1x` vs 1T CPU, `11.6x` vs 12T) |
-| **`count_json` (128 MB)** | 5.65 ms | 3.57 ms | **0.30 ms** | 5.80 ms | **3.13 ms** | **HYBRID (35% GPU)** on Host RAM (`1.14x` vs 12T CPU); **GPU VRAM: 452 GB/s** (`19.0x` vs 1T) |
-| **`GemmI8` (537M int8 MAC)** | 14.33 ms | 2.71 ms | **0.13 ms** | **0.56 ms** | 0.57 ms | **RTX GPU dominates BOTH VRAM & E2E:** **`4.06 TMAC/s` (8.12 TOPS)** via bank-conflict-free 16×16 tiled `dp4a.s32.s32` (**`20.5x`** vs 12T CPU VRAM, **`108.5x`** vs 1T, **`4.8x`** vs 12T even including PCIe!) |
+| **`div13_mix` (128 MB)** | 10.50 ms | 3.64 ms | **0.29 ms** | 5.79 ms | **3.16 ms** | **HYBRID (35% GPU)** wins Host RAM; **GPU VRAM: 467 GB/s** (`93%` of 504 GB/s peak, `36.5x` vs 1T) |
+| **`clamp_affine` (128 MB)** | 5.48 ms | 3.44 ms | **0.29 ms** | 5.79 ms | **3.17 ms** | **HYBRID (35% GPU)** wins Host RAM; **GPU VRAM: 468 GB/s** (`19.1x` vs 1T, `11.9x` vs 12T) |
+| **`count_json` (128 MB)** | 5.57 ms | 3.49 ms | **0.30 ms** | 5.80 ms | **3.07 ms** | **HYBRID (35% GPU)** wins Host RAM (`1.14x` vs 12T); **GPU VRAM: 452 GB/s** (`18.8x` vs 1T) |
+| **`FusedF32` (128 MB, FMA)** | 6.06 ms | 3.92 ms | **0.32 ms** | 5.64 ms | 3.92 ms | **AVX2 FMA3 + PTX/Vulkan SPIR-V:** **415 GB/s** VRAM (`18.7x` vs 1T, `12.1x` vs 12T CPU) |
+| **`GemmI8` dp4a (537M MAC)** | 14.30 ms | 3.10 ms | **0.13 ms** | **0.56 ms** | 0.58 ms | **16×16 tiled `dp4a.s32.s32`:** `4.04 TMAC/s` (`8.08 TOPS`, `23.3x` vs 12T VRAM, `5.5x` E2E) |
+| **`GemmI8-TC` (537M MAC)** | 14.30 ms | 3.10 ms | **0.04 ms** | **0.48 ms** | 0.48 ms | **NVIDIA Tensor Cores (`mma.sync`):** **`12.5 TMAC/s` (25.0 TOPS)** — **`72.0x` vs 12T CPU**, **`333x` vs 1T** (`6.5x` E2E!) |
+| **`LLM-TC` (8.6B int8 MAC)** | 228.80 ms* | 49.57 ms* | **0.25 ms** | — | — | **Ada Tensor Cores (`sm_89`):** **`34.7 TMAC/s` (69.4 TOPS int8!)** — **`200x` vs 12T CPU** (zero CUDA SDK, zero cuBLAS!) |
+
+*\*`LLM-TC` (`4096×512×4096`) CPU columns scaled `16x` from the verified `537M MAC` AVX2 baseline; GPU Tensor Core time (`0.25 ms`) measured live via hardware CUDA events; Tensor Core bit-exact parity verified on both `2048×64×4096` and non-aligned `77×45×128` edge sizes.*
+*Cross-vendor **Vulkan SPIR-V 1.0** compute execution also verified live on `NVIDIA GeForce RTX 4070 Ti` via zero-dep `vulkan-1.dll` (`65,536` fused `f32` elements exact).*
 
 **When each backend wins (measured reality):**
 - **CPU AVX2 wins** on small/L1-resident workloads (`< 100 KB`) where GPU kernel launch overhead (`~5–15 µs`) exceeds CPU runtime.
@@ -77,33 +87,30 @@ Live measured benchmarks on **Intel Core i7-12700K (12 worker threads AVX2) + NV
 Requirements: Rust toolchain (`cargo` / `rustc`) on `x86_64`. **Zero external crates.** Optional NVIDIA GPU driver (`nvcuda.dll` / `libcuda.so.1`) for live GPU & Hybrid execution (gracefully degrades on CPU-only machines).
 
 ```bash
-# 1. Run all 11 formal verification, SAT, E-Graph, AOT, RL, PTX & live GPU tests
+# 1. Run all 21 formal verification, SAT, untrusted-decoder fuzz, spill stress,
+#    Merkle cache, auto-dispatch, F32/FMA3, Tensor Core, ARM64 & live Vulkan tests
 cargo test --release
 
 # 2. Run the full 9-phase discovery, RL self-play, AOT, CPU & GPU benchmark arena
 cargo run --release
 
-# 3. Run the dedicated Heterogeneous CPU vs Multi-Core vs RTX GPU vs Hybrid benchmark
+# 3. Run the live Heterogeneous CPU vs Multi-Core vs RTX CUDA/TensorCore vs Hybrid benchmark
 ./target/release/noema gpu
 
-# 4. Compile any .nma binary (or the tiled dp4a GemmI8 kernel) directly to NVIDIA PTX
+# 4. Compile .nma binaries directly to NVIDIA PTX (including Tensor Core mma.sync!)
 ./target/release/noema ptx artifacts/div13_mix_fold.nma
-./target/release/noema ptx --gemm sm_89
+./target/release/noema ptx --tc sm_89
 
-# 5. Synthesize a verified .nma binary from a user-defined Boundary Contract (.nmac)
+# 5. Compile .nma binaries directly to ARM64 / AArch64 + NEON machine code & ELF64 .o
+./target/release/noema arm64 artifacts/masked_blend.nma -o artifacts/blend_arm64.o
+
+# 6. Synthesize, SAT-verify & zero-linker AOT build from a Boundary Contract (.nmac)
 ./target/release/noema synth examples/masked_blend.nmac -o artifacts/custom_blend.nma
-
-# 6. Independently run the Formal Verification Gate on a .nma binary
 ./target/release/noema verify artifacts/custom_blend.nma --contract examples/masked_blend.nmac
-
-# 7. AOT-compile .nma binaries into standalone .dll, .obj, .o, .h, and .py FFI bindings
 ./target/release/noema build artifacts/custom_blend.nma --out artifacts/custom_lib
 
-# 8. Inspect raw binary hex, Merkle root, Human Projection, and x86-64 disassembly
-./target/release/noema inspect artifacts/sort4.nma
-
-# 9. (Windows) Call the compiled zero-linker PE32+ DLL directly from Python
-python examples/verify_python_ffi.py
+# 7. Drop-in Python SDK (synthesizes, SAT-proves, Merkle-caches, and loads native code!)
+PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); print(hex(f(0xFF00, 0x00FF, 0x0F0F)))"
 ```
 
 ---
@@ -112,25 +119,25 @@ python examples/verify_python_ffi.py
 
 | Module | Responsibility |
 |---|---|
-| `src/ir.rs` & `src/codec.rs` | Content-addressed 128-bit Merkle DAG & RVSDG IR, hash-consing GVN, De Bruijn varint `.nma` wire format, and Human Projection. |
+| `src/lib.rs`, `src/cache.rs`, `src/runtime.rs` | Reusable library crate, content-addressed `MerkleCache`, and unified `Engine` auto-routing across CPU-1T, CPU-MT, Hybrid CPU+GPU, and RTX Tensor Core GPU. |
+| `src/module.rs` | Merkle-linked multi-function modules (`.nmam` binary bundles) with tamper-proof 128-bit `Hash128` call inlining. |
+| `src/ir.rs` & `src/codec.rs` | Content-addressed 128-bit Merkle DAG IR (`i64`, `i8`, `f32`/FMA, `ArrayFilter`), hardened zero-panic De Bruijn varint `.nma` codec, and `Graph`/`Program::validate()`. |
 | `src/contract_dsl.rs` | Declarative `.nmac` Boundary Contract parser (`scalar`, `sort`, `array_fold`, `array_scan`, `byte_scan`, `dot_i8`). |
-| `src/sat.rs` & `src/verifier.rs` | MiniSat-style 64-bit bit-blasted CDCL SAT prover (2-watched literals, 1-UIP, VSIDS) + Knuth 0-1 Principle verifier. |
+| `src/sat.rs` & `src/verifier.rs` | Structural AIG gate-hashed 64-bit CDCL SAT prover (translation-validating E-Graph rewrites over all $2^{192}$ inputs!), Knuth 0-1 Principle verifier, and `MemorySafetyContract` prover. |
 | `src/egraph.rs` | Equality saturation E-Graph superoptimizer with algebraic/BMI1 rules, `LEA` fusion, and exact Granlund–Montgomery magic division. |
-| `src/x86_64.rs` & `src/jit.rs` | Bare-metal x86-64/BMI1/BMI2/AVX2 machine-code emitter supporting Windows x64 (`VirtualAlloc`) and Linux SysV AMD64 (`mmap`) W^X JIT, plus 32-byte/iter `ByteScan` and overflow-safe `DotI8`. |
-| `src/aot.rs` | Zero-linker AOT emitter for standalone Windows PE32+ `.dll`, COFF `.obj`, Linux ELF64 `.o`, C `.h`, and Python `ctypes` `.py`. |
-| `src/evolution.rs` & `src/library.rs` | Meet-in-the-Middle OE + CEGIS synthesis, AlphaDev-style sorting evolution, `RDTSC` hardware schedule search, and DreamCoder concept mining. |
-| `src/policy.rs` | Zero-dep 2-layer MLP + REINFORCE self-play RL policy trainer over raw synthetic `.nma` Merkle graphs + `.nmap` binary weight persistence. |
-| `src/cuda_rt.rs` | Zero-dependency dynamic CUDA Driver API loader (`nvcuda.dll` / `libcuda.so.1`) with driver PTX→SASS JIT, pinned host DMA (`cuMemHostAlloc`), async streams, and CUDA event timing. |
-| `src/gpu_ptx.rs` | `.nma` → NVIDIA PTX (`sm_89`) GPU compiler for `ArrayFold`, 32-bit SWAR `ByteScan`, `dp4a` `DotI8`, and bank-conflict-free 16×16 shared-memory tiled `dp4a.s32.s32` `GemmI8`. |
-| `src/hetero.rs` | Heterogeneous execution & benchmarking engine coordinating single-core AVX2, multi-core AVX2 (`std::thread::scope`), RTX GPU PTX, and simultaneous Hybrid CPU+GPU co-execution. |
+| `src/x86_64.rs` & `src/jit.rs` | Bare-metal x86-64/BMI1/BMI2/AVX2/FMA3 emitter (128-slot spill-safe framing, fused `ArrayMapF32`, branchless `ArrayFilter`, `ByteScan`, `DotI8`) + Win64/Linux W^X JIT. |
+| `src/arm64.rs` | Native AArch64 / ARM64 + NEON 32-bit machine-code emitter (`BIC`, `UMULH`, `CSEL`, NEON `CNT+ADDV` popcnt), ELF64 `EM_AARCH64` `.o` emitter, and bit-exact ISA verifier. |
+| `src/aot.rs` & `python/noema/` | Zero-linker AOT emitter (PE32+ `.dll`, COFF `.obj`, ELF64 `.o`, C `.h`, Python `.py`) + drop-in zero-dep Python SDK (`noema.compile_contract`). |
+| `src/cuda_rt.rs` & `src/gpu_ptx.rs` | Zero-dep CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`, pinned DMA) + PTX 7.8 compiler for `ArrayFold`, `ByteScan`, `DotI8`, `ArrayMapF32`, tiled `dp4a` `GemmI8`, and **Tensor Core `mma.sync.aligned.m16n8k32`**. |
+| `src/spirv.rs` & `src/vulkan_rt.rs` | Zero-dep Khronos **Vulkan SPIR-V 1.0** binary compute shader compiler + live `vulkan-1.dll` / `libvulkan.so.1` compute driver runtime (cross-vendor AMD/Intel/Apple/NVIDIA). |
+| `src/hetero.rs`, `src/evolution.rs`, `src/library.rs`, `src/policy.rs` | Heterogeneous CPU/GPU/Hybrid engine, CEGIS + AlphaDev synthesis, DreamCoder concept mining, and REINFORCE self-play RL neural policy trainer (`.nmap`). |
 
 ---
 
 ## Current Limitations & Roadmap
 
-- **Current scope:** Pure scalar kernels, fixed-size sorting networks, bounded array folds/scans, SIMD byte-stream scanners, quantized `int8` dot products, and tiled `int8` GEMM across **x86-64 CPU (Windows & Linux)** and **NVIDIA CUDA GPUs (PTX)**. No general heap allocation, OS syscalls, Tensor Core `mma.sync`, Vulkan/AMD ROCm, or ARM64/NEON backend yet.
-- **RL policy scale:** The built-in 2-layer MLP trains in `<100 ms` on CPU as a proof-of-concept; scaling to multi-function synthesis requires a deeper graph neural network / Transformer trained over larger self-play curricula.
-- **Next steps:** Tensor Core (`mma.sync.aligned`) PTX lowering for `int8`/`fp16` GEMM, Vulkan/SPIR-V cross-vendor GPU backend, ARM64/NEON backend, and deeper GNN/Transformer self-play training over `.nma` corpora.
+- **Current scope:** Verified compute kernels across scalar integer, sorting networks, array folds/scans, branchless memory-safe filters, SIMD byte scanners, fused `f32` FMA array maps, quantized `int8` dot products, and Tensor Core `int8` GEMM — compiling to **x86-64**, **ARM64/NEON**, **NVIDIA CUDA PTX / Tensor Cores**, and **Vulkan SPIR-V**. No general heap allocator, OS syscalls, or multi-stage async `cp.async` Hopper/Blackwell warp-group GEMM yet.
+- **Next steps:** `fp16`/`bf16` & `int4` weight-only Tensor Core GEMM (`mma.sync` + `ldmatrix`), ARM64 NEON `ArrayMapF32`/`DotI8` (`FMLA.4S`/`SDOT.4S`) loops + Apple Silicon Mach-O `.o`, and scaling the self-play RL policy to a GNN/Transformer over multi-function `.nmam` corpora.
 
 ---
 

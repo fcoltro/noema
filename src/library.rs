@@ -213,6 +213,21 @@ impl ConceptLibrary {
                     resolve(*a, &mut tpl, &node_map),
                     resolve(*b, &mut tpl, &node_map),
                 ),
+                Op::FConst(bits) => Op::FConst(*bits),
+                Op::FNeg(a) => Op::FNeg(resolve(*a, &mut tpl, &node_map)),
+                Op::FAbs(a) => Op::FAbs(resolve(*a, &mut tpl, &node_map)),
+                Op::FSqrt(a) => Op::FSqrt(resolve(*a, &mut tpl, &node_map)),
+                Op::FAdd(a, b) => Op::FAdd(resolve(*a, &mut tpl, &node_map), resolve(*b, &mut tpl, &node_map)),
+                Op::FSub(a, b) => Op::FSub(resolve(*a, &mut tpl, &node_map), resolve(*b, &mut tpl, &node_map)),
+                Op::FMul(a, b) => Op::FMul(resolve(*a, &mut tpl, &node_map), resolve(*b, &mut tpl, &node_map)),
+                Op::FDiv(a, b) => Op::FDiv(resolve(*a, &mut tpl, &node_map), resolve(*b, &mut tpl, &node_map)),
+                Op::FMin(a, b) => Op::FMin(resolve(*a, &mut tpl, &node_map), resolve(*b, &mut tpl, &node_map)),
+                Op::FMax(a, b) => Op::FMax(resolve(*a, &mut tpl, &node_map), resolve(*b, &mut tpl, &node_map)),
+                Op::FFma(a, b, c) => Op::FFma(
+                    resolve(*a, &mut tpl, &node_map),
+                    resolve(*b, &mut tpl, &node_map),
+                    resolve(*c, &mut tpl, &node_map),
+                ),
                 Op::Arg(_) | Op::Macro { .. } => unreachable!(),
             };
             let tid = tpl.add(new_op);
