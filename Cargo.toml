@@ -1,0 +1,11 @@
+[package]
+name = "noema"
+version = "0.1.0"
+edition = "2024"
+description = "NOEMA: A Post-Human Content-Addressed Binary Graph Language, E-Graph Superoptimizer, Formal Verifier, and Bare-Metal x86-64 Self-Play Compiler"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
