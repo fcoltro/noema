@@ -10,6 +10,7 @@ jobs:
   test:
     name: Build, Verify & Run (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 6
     strategy:
       fail-fast: false
       matrix:
