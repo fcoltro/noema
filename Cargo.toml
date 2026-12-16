@@ -11,6 +11,5 @@ description = "NOEMA: Zero-dependency Post-Human Binary Graph Language, CDCL SAT
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 panic = "abort"

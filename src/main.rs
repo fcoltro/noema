@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![cfg_attr(not(target_arch = "x86_64"), allow(unused_imports))]
 
 use std::env;
 use std::fs;

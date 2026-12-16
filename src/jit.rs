@@ -133,6 +133,22 @@ mod platform {
                     munmap(p, alloc_size);
                     return Err("mprotect(PROT_READ | PROT_EXEC) failed".into());
                 }
+                #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+                {
+                    let mut addr = (p as usize) & !63usize;
+                    let end = (p as usize) + code.len();
+                    while addr < end {
+                        core::arch::asm!("dc cvau, {0}", in(reg) addr, options(nostack, preserves_flags));
+                        addr += 64;
+                    }
+                    core::arch::asm!("dsb ish", options(nostack, preserves_flags));
+                    let mut addr = (p as usize) & !63usize;
+                    while addr < end {
+                        core::arch::asm!("ic ivau, {0}", in(reg) addr, options(nostack, preserves_flags));
+                        addr += 64;
+                    }
+                    core::arch::asm!("dsb ish", "isb", options(nostack, preserves_flags));
+                }
             }
             Ok((p, alloc_size))
         }
