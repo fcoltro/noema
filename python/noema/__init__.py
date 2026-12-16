@@ -88,7 +88,9 @@ def compile_contract(
     out_base = work / f"lib_{name}"
 
     is_win = platform.system() == "Windows"
-    is_mac_arm64 = platform.system() == "Darwin" and platform.machine().lower() in ("arm64", "aarch64")
+    is_arm64 = platform.machine().lower() in ("arm64", "aarch64")
+    is_mac_arm64 = platform.system() == "Darwin" and is_arm64
+    is_linux_arm64 = platform.system() == "Linux" and is_arm64
     if is_win:
         shared_path = work / f"lib_{name}.dll"
     elif is_mac_arm64:
@@ -104,10 +106,14 @@ def compile_contract(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        if is_mac_arm64:
+        if is_mac_arm64 or is_linux_arm64:
             obj_path = work / f"lib_{name}.o"
+            cmd = [str(bin_path), "arm64", str(nma_path)]
+            if is_mac_arm64:
+                cmd.append("--macho")
+            cmd.extend(["-o", str(obj_path)])
             subprocess.run(
-                [str(bin_path), "arm64", str(nma_path), "--macho", "-o", str(obj_path)],
+                cmd,
                 check=True,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,

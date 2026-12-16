@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-14]
 
     steps:
       - uses: actions/checkout@v4
@@ -46,11 +46,17 @@ jobs:
         if: runner.os == 'Windows'
         run: python examples/verify_python_ffi.py
 
-      - name: Verify live Python FFI against Linux ELF64 .o linked to .so
-        if: runner.os == 'Linux'
+      - name: Verify live Python FFI against Linux x86-64 ELF64 .o linked to .so
+        if: runner.os == 'Linux' && runner.arch == 'X64'
         run: |
           cc -shared -o artifacts/libnoema_kernels.so artifacts/noema_kernels.o
-          python3 -c "import ctypes; lib = ctypes.CDLL('./artifacts/libnoema_kernels.so'); lib.noema_is_pow2.argtypes=[ctypes.c_int64]; lib.noema_is_pow2.restype=ctypes.c_int64; assert lib.noema_is_pow2(1024)==1 and lib.noema_is_pow2(1023)==0; a=(ctypes.c_int8*64)(*([3]*64)); b=(ctypes.c_int8*64)(*([-2]*64)); lib.noema_dot_i8.argtypes=[ctypes.POINTER(ctypes.c_int8),ctypes.POINTER(ctypes.c_int8),ctypes.c_size_t]; lib.noema_dot_i8.restype=ctypes.c_int64; assert lib.noema_dot_i8(a,b,64)==-384; print('Linux ELF64 -> .so -> Python FFI OK!')"
+          python3 -c "import ctypes; lib = ctypes.CDLL('./artifacts/libnoema_kernels.so'); lib.noema_is_pow2.argtypes=[ctypes.c_int64]; lib.noema_is_pow2.restype=ctypes.c_int64; assert lib.noema_is_pow2(1024)==1 and lib.noema_is_pow2(1023)==0; a=(ctypes.c_int8*64)(*([3]*64)); b=(ctypes.c_int8*64)(*([-2]*64)); lib.noema_dot_i8.argtypes=[ctypes.POINTER(ctypes.c_int8),ctypes.POINTER(ctypes.c_int8),ctypes.c_size_t]; lib.noema_dot_i8.restype=ctypes.c_int64; assert lib.noema_dot_i8(a,b,64)==-384; print('Linux x86-64 ELF64 -> .so -> Python FFI OK!')"
+
+      - name: Verify live Linux ARM64 ELF64 (EM_AARCH64=183) .o -> .so -> Python FFI execution
+        if: runner.os == 'Linux' && runner.arch == 'ARM64'
+        run: |
+          cc -shared -o artifacts/libnoema_arm64.so artifacts/ci_arm64_elf.o
+          python3 -c "import ctypes; lib = ctypes.CDLL('./artifacts/libnoema_arm64.so'); f = lib.noema_ci_blend; f.argtypes=[ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]; f.restype=ctypes.c_int64; assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; assert f(-1, 0, 0x5555) == -0x5556; print('Linux ARM64 ELF64 -> .so -> Live Hardware Execution OK!')"
 
       - name: Verify live Apple Silicon ARM64 Mach-O .o -> .dylib -> Python FFI execution
         if: runner.os == 'macOS'

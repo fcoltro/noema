@@ -25,7 +25,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             ext: ".exe"
             archive: zip
-          - os: macos-latest
+          - os: macos-14
             target: aarch64-apple-darwin
             ext: ""
             archive: tar.gz
