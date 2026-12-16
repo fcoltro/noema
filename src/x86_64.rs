@@ -2126,6 +2126,15 @@ fn compile_array_fold_avx2(
         asm.vmovdqu_store_xmm(Reg::Rsp, 128 + (k as i32) * 16, Ymm(6 + k));
     }
 
+    #[cfg(unix)]
+    {
+        // Normalize SysV AMD64 args (RDI=ptr, RSI=len, RDX=p0, RCX=p1) -> (RCX, RDX, R8, R9)
+        asm.mov_rr(Reg::R9, Reg::Rcx);
+        asm.mov_rr(Reg::R8, Reg::Rdx);
+        asm.mov_rr(Reg::Rdx, Reg::Rsi);
+        asm.mov_rr(Reg::Rcx, Reg::Rdi);
+    }
+
     // Fixed GPRs: RBX = ptr, RSI = end_total, RDI = end_vec, R8 = p0, R9 = p1
     asm.mov_rr(Reg::Rbx, Reg::Rcx);
     asm.lea_sib(Reg::Rsi, Reg::Rbx, Reg::Rdx, 8, 0);
@@ -2367,6 +2376,11 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
     match &prog.kind {
         // --- ZERO-OVERHEAD LEAF SCALAR CODEGEN ---
         ProgramKind::Scalar => {
+            #[cfg(windows)]
+            const ABI_ARGS: [Reg; 4] = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
+            #[cfg(unix)]
+            const ABI_ARGS: [Reg; 4] = [Reg::Rdi, Reg::Rsi, Reg::Rdx, Reg::Rcx];
+
             let needs_special = g.nodes.iter().any(|op| {
                 matches!(op, Op::MulHiU(_, _) | Op::UDiv(_, _) | Op::URem(_, _))
             });
@@ -2375,20 +2389,17 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
             // Fast Leaf Path: try purely volatile registers (ZERO push/pop, ZERO stack frame!).
             if !needs_special && arity <= 3 {
                 let mut leaf = Asm::new(record_notes);
-                // Windows x64 volatile regs: RAX, RCX, RDX, R8, R9, R10, R11.
-                // Move incoming args (RCX, RDX, R8) -> (R8, R9, R10) safely without clobbering!
                 let arg_dest = [Reg::R8, Reg::R9, Reg::R10];
-                if arity == 3 {
-                    leaf.mov_rr(Reg::R10, Reg::R8);
-                    leaf.mov_rr(Reg::R9, Reg::Rdx);
-                    leaf.mov_rr(Reg::R8, Reg::Rcx);
-                } else if arity == 2 {
-                    leaf.mov_rr(Reg::R9, Reg::Rdx);
-                    leaf.mov_rr(Reg::R8, Reg::Rcx);
-                } else if arity == 1 {
-                    leaf.mov_rr(Reg::R8, Reg::Rcx);
+                // Move incoming ABI args -> (R8, R9, R10) safely in reverse order (zero clobber on Win64 & SysV!).
+                for k in (0..arity).rev() {
+                    leaf.mov_rr(arg_dest[k], ABI_ARGS[k]);
                 }
                 let mut vol_pool = vec![Reg::R11, Reg::Rcx];
+                #[cfg(unix)]
+                {
+                    vol_pool.push(Reg::Rdi);
+                    vol_pool.push(Reg::Rsi);
+                }
                 for k in arity..3 {
                     vol_pool.push(arg_dest[k]);
                 }
@@ -2413,10 +2424,9 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 asm.push(r);
             }
             asm.sub_ri(Reg::Rsp, 120);
-            let win_args = [Reg::Rcx, Reg::Rdx, Reg::R8, Reg::R9];
             let arg_dest = [Reg::R12, Reg::R13, Reg::R14, Reg::R15];
             for k in 0..arity {
-                asm.mov_rr(arg_dest[k], win_args[k]);
+                asm.mov_rr(arg_dest[k], ABI_ARGS[k]);
             }
             let mut pool = vec![Reg::Rbx, Reg::Rbp, Reg::Rsi, Reg::Rdi, Reg::R8, Reg::R9, Reg::R10, Reg::R11];
             for k in arity..4 {
@@ -2437,31 +2447,44 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
 
         // --- ZERO-OVERHEAD LEAF IN-PLACE REGISTER SORTING NETWORK ---
         ProgramKind::InPlaceTuple { len } => {
+            #[cfg(windows)]
+            const PTR_ARG: Reg = Reg::Rcx;
+            #[cfg(unix)]
+            const PTR_ARG: Reg = Reg::Rdi;
+
             let n = *len as usize;
             let mut asm = Asm::new(record_notes);
             if is_pure_compare_exchange_network(&g) && n <= 12 {
-                // Prioritize ALL volatile registers FIRST (R8, R9, R10, R11, RDX) while keeping
-                // base ptr in RCX and compare-swap scratch in RAX!
-                // Result: sort4 & sort5 have ZERO pushes, ZERO pops, ZERO stack traffic!
-                //         sort6 has only ONE push/pop (RBX)!
+                // Prioritize ALL volatile registers FIRST while keeping base ptr in PTR_ARG and scratch in RAX!
+                #[cfg(windows)]
                 let ordered_regs = [
-                    Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::Rdx, // 5 volatile!
+                    Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::Rdx, // 5 volatile on Win64
                     Reg::Rbx, Reg::Rsi, Reg::Rdi, Reg::Rbp, Reg::R12, Reg::R13, Reg::R14,
                 ];
+                #[cfg(unix)]
+                let ordered_regs = [
+                    Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::Rdx, Reg::Rsi, Reg::Rcx, // 7 volatile on SysV!
+                    Reg::Rbx, Reg::Rbp, Reg::R12, Reg::R13, Reg::R14,
+                ];
+                #[cfg(windows)]
+                let is_vol = |r: &Reg| matches!(r, Reg::R8 | Reg::R9 | Reg::R10 | Reg::R11 | Reg::Rdx);
+                #[cfg(unix)]
+                let is_vol = |r: &Reg| matches!(r, Reg::R8 | Reg::R9 | Reg::R10 | Reg::R11 | Reg::Rdx | Reg::Rsi | Reg::Rcx);
+
                 let saved: Vec<Reg> = ordered_regs[..n]
                     .iter()
                     .copied()
-                    .filter(|r| !matches!(r, Reg::R8 | Reg::R9 | Reg::R10 | Reg::R11 | Reg::Rdx))
+                    .filter(|r| !is_vol(r))
                     .collect();
                 for &r in &saved {
                     asm.push(r);
                 }
                 for k in 0..n {
-                    asm.load64(ordered_regs[k], Reg::Rcx, (k * 8) as i32);
+                    asm.load64(ordered_regs[k], PTR_ARG, (k * 8) as i32);
                 }
                 emit_fused_sort_network(&mut asm, &g, &ordered_regs[..n]);
                 for k in 0..n {
-                    asm.store64(Reg::Rcx, (k * 8) as i32, ordered_regs[k]);
+                    asm.store64(PTR_ARG, (k * 8) as i32, ordered_regs[k]);
                 }
                 for &r in saved.iter().rev() {
                     asm.pop(r);
@@ -2478,7 +2501,7 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 asm.push(r);
             }
             asm.sub_ri(Reg::Rsp, 120);
-            asm.mov_rr(Reg::Rbp, Reg::Rcx);
+            asm.mov_rr(Reg::Rbp, PTR_ARG);
             let tuple_regs = [
                 Reg::R8, Reg::R9, Reg::R10, Reg::R11, Reg::R12, Reg::R13, Reg::R14, Reg::R15,
                 Reg::Rbx, Reg::Rsi, Reg::Rdi,
@@ -2523,6 +2546,15 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 asm.push(r);
             }
             asm.sub_ri(Reg::Rsp, 120);
+
+            #[cfg(unix)]
+            {
+                // Normalize SysV AMD64 args (RDI=ptr, RSI=len, RDX=p0, RCX=p1) -> (RCX, RDX, R8, R9)
+                asm.mov_rr(Reg::R9, Reg::Rcx);
+                asm.mov_rr(Reg::R8, Reg::Rdx);
+                asm.mov_rr(Reg::Rdx, Reg::Rsi);
+                asm.mov_rr(Reg::Rcx, Reg::Rdi);
+            }
 
             let unroll = schedule.unroll.clamp(1, 8) as usize;
             let k_accs = (schedule.accumulators.clamp(1, 4) as usize).min(unroll);
@@ -2638,6 +2670,15 @@ pub fn compile_program(prog: &Program, record_notes: bool) -> Result<JitCode, St
                 asm.push(r);
             }
             asm.sub_ri(Reg::Rsp, 120);
+
+            #[cfg(unix)]
+            {
+                // Normalize SysV AMD64 args (RDI=ptr, RSI=len, RDX=init, RCX=p0) -> (RCX, RDX, R8, R9)
+                asm.mov_rr(Reg::R9, Reg::Rcx);
+                asm.mov_rr(Reg::R8, Reg::Rdx);
+                asm.mov_rr(Reg::Rdx, Reg::Rsi);
+                asm.mov_rr(Reg::Rcx, Reg::Rdi);
+            }
 
             let unroll = schedule.unroll.clamp(1, 4) as usize;
             asm.mov_rr(Reg::Rbx, Reg::Rcx);
