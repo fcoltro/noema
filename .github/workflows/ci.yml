@@ -23,15 +23,17 @@ jobs:
       - name: Run formal verification, AOT, RL policy & bare-metal JIT test suite
         run: cargo test --release -- --nocapture
 
-      - name: Run NOEMA v0.2 8-phase discovery, RL self-play, AOT & benchmark arena
+      - name: Run NOEMA v0.3 9-phase discovery, RL self-play, AOT, CPU & GPU/PTX arena
         run: cargo run --release
 
-      - name: Verify .nmac CLI toolchain (synth -> verify -> build)
+      - name: Verify .nmac CLI toolchain & PTX GPU lowering (synth -> verify -> build -> ptx)
         shell: bash
         run: |
           ./target/release/noema synth examples/masked_blend.nmac -o artifacts/ci_blend.nma
           ./target/release/noema verify artifacts/ci_blend.nma --contract examples/masked_blend.nmac
           ./target/release/noema build artifacts/ci_blend.nma --out artifacts/ci_lib
+          ./target/release/noema ptx artifacts/div13_mix_fold.nma | grep -q "noema_gpu_fold"
+          ./target/release/noema ptx --gemm sm_89 | grep -q "dp4a.s32.s32"
 
       - name: Verify live Python FFI against zero-linker Windows PE32+ DLL
         if: runner.os == 'Windows'

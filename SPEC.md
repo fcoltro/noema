@@ -1,4 +1,4 @@
-# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.2)
+# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.3)
 
 This document formally specifies the **`.nma`** non-text binary program wire format, the **128-bit Merkle content addressing** scheme, the **`.nmap`** neural policy weight format, and the **`.nmac`** Boundary Contract DSL.
 
@@ -89,3 +89,15 @@ Supported kinds:
 
 ## 4. `.nmap` Neural Policy Binary Format
 - Magic: `4E 4D 41 50` (`"NMAP"`), `epochs_trained: u32`, followed by little-endian `f32` MLP weights (`W1[48][20]`, `b1[48]`, `W2[23][48]`, `b2[23]`).
+
+---
+
+## 5. Heterogeneous Multi-Target Lowering (x86-64 AVX2 + NVIDIA PTX GPU)
+Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution schedules, a single `.nma` binary compiles simultaneously to:
+1. **x86-64 / BMI1 / BMI2 / AVX2** (single-core or multi-core via `std::thread::scope`) for low-latency CPU execution and zero-linker `.dll`/`.obj`/`.o` AOT libraries.
+2. **NVIDIA PTX 7.8 (`sm_89` / `sm_XY`)** JIT-compiled directly to native GPU SASS by `nvcuda.dll` / `libcuda.so.1` (zero CUDA SDK required):
+   - `ArrayFold` → grid-stride parallel threads + unrolled power-of-2 shared-memory tree reduction
+   - `ByteScan` → coalesced 32-bit SWAR (`popc.b32`) across warps
+   - `DotI8` → `dp4a.s32.s32` with overflow-safe 64-bit widening
+   - `GemmI8` → bank-conflict-free 16×16 shared-memory tiled (padded stride-17) `dp4a.s32.s32`
+3. **Simultaneous Hybrid CPU + GPU Co-Execution**: associative reductions/scans partition Host-RAM slices across multi-core CPU AVX2 (`[0..split]`) and an async pinned-DMA CUDA stream (`[split..N]`), merging partial results bit-for-bit.

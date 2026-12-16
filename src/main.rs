@@ -4,9 +4,12 @@ mod aot;
 mod bench;
 mod codec;
 mod contract_dsl;
+mod cuda_rt;
 mod egraph;
 mod eval;
 mod evolution;
+mod gpu_ptx;
+mod hetero;
 mod ir;
 mod jit;
 mod library;
@@ -33,11 +36,16 @@ use bench::{
 };
 use codec::{decode_program, encode_graph, encode_program};
 use contract_dsl::{ContractSpec, parse_contract_file};
+use cuda_rt::CudaRuntime;
 use egraph::{CostModel, superoptimize};
 use evolution::{
     evolve_array_kernel, evolve_byte_scan, evolve_dot_i8, synthesize_scalar,
     synthesize_sort_network,
 };
+use gpu_ptx::{
+    compile_array_fold_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx, compile_gemm_i8_ptx,
+};
+use hetero::{HeteroBenchRow, run_heterogeneous_showcase};
 use ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, Op, Program};
 use library::ConceptLibrary;
 use policy::{NeuralPolicy, policy_guided_synthesize, run_self_play_rl_training};
@@ -211,8 +219,8 @@ fn save_nma(dir: &Path, name: &str, prog: &Program) -> Vec<u8> {
 fn run_demo() {
     let caps = CpuCaps::detect();
     println!("================================================================================");
-    println!("  NOEMA v0.2 — Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph");
-    println!("               Superoptimizer, RL Self-Play Policy & Native x86-64/AVX2 AOT/JIT");
+    println!("  NOEMA v0.3 — Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph");
+    println!("               Superoptimizer, RL Policy & Heterogeneous CPU/AVX2 + GPU/PTX");
     println!("================================================================================");
     println!(
         "  Host CPU Features: AVX2={} | BMI1={} | BMI2={} | POPCNT={} | LZCNT={}",
@@ -646,11 +654,149 @@ fn run_demo() {
         );
     }
     println!();
+
+    // =========================================================================
+    // PHASE 9: HETEROGENEOUS CPU + NVIDIA GPU (PTX) + HYBRID CO-EXECUTION
+    // =========================================================================
+    println!("--------------------------------------------------------------------------------");
+    println!("  PHASE 9: HETEROGENEOUS EXECUTION (Same .nma -> x86-64 AVX2 + NVIDIA PTX GPU)");
+    println!("--------------------------------------------------------------------------------");
+    match CudaRuntime::try_init() {
+        Ok(rt) => {
+            println!(
+                "  GPU Detected : {} ({} SMs, sm_{}{}, {} MiB VRAM) via zero-dep CUDA Driver API",
+                rt.info.name, rt.info.sm_count, rt.info.sm_major, rt.info.sm_minor, rt.info.total_vram_mb
+            );
+            match run_heterogeneous_showcase(
+                &rt,
+                &ev_div13.best_program,
+                &ev_clamp.best_program,
+                &json_prog,
+                &dot_prog,
+            ) {
+                Ok(rows) => print_hetero_table(&rows),
+                Err(e) => println!("  [GPU WARNING] Heterogeneous run skipped: {e}"),
+            }
+        }
+        Err(reason) => {
+            println!("  [CPU-ONLY HOST] CUDA GPU unavailable ({reason}).");
+            println!("  Static `.nma -> PTX` GPU compilation is still available via `noema ptx <file.nma>`.");
+        }
+    }
+
+    println!();
     println!("  Try CLI commands:");
+    println!("    noema gpu                                                          # Live CPU vs GPU vs Hybrid");
+    println!("    noema ptx artifacts/div13_mix_fold.nma                             # Emit NVIDIA PTX assembly");
+    println!("    noema ptx --gemm sm_89                                             # Emit tiled dp4a GemmI8 PTX");
     println!("    noema synth examples/masked_blend.nmac -o artifacts/custom_blend.nma");
     println!("    noema build artifacts/custom_blend.nma --out artifacts/custom_lib");
     println!("    noema verify artifacts/custom_blend.nma --contract examples/masked_blend.nmac");
     println!("    noema inspect artifacts/sort4.nma");
+}
+
+fn print_hetero_table(rows: &[HeteroBenchRow]) {
+    println!();
+    println!(
+        "  {:<18} | {:>8} | {:>8} | {:>8} | {:>8} | {:>8} | {:<22}",
+        "Workload", "CPU 1T", "CPU MT", "GPU VRAM", "GPU E2E", "HYBRID", "Notes / Speedup"
+    );
+    println!(
+        "  {:-<18}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<8}-+-{:-<22}",
+        "", "", "", "", "", "", ""
+    );
+    for r in rows {
+        println!(
+            "  {:<18} | {:>5.2} ms | {:>5.2} ms | {:>5.2} ms | {:>5.2} ms | {:>5.2} ms | {}",
+            r.workload,
+            r.cpu_1t_ms,
+            r.cpu_mt_ms,
+            r.gpu_vram_ms,
+            r.gpu_e2e_ms,
+            r.hybrid_ms,
+            r.metric_note
+        );
+    }
+    println!();
+    for r in rows {
+        println!(
+            "    -> {:<18} Winner: {} (Hybrid GPU share: {}%)",
+            r.workload, r.winner, r.hybrid_gpu_pct
+        );
+    }
+}
+
+fn cmd_gpu() {
+    println!("================================================================================");
+    println!("  NOEMA v0.3 — Heterogeneous CPU (AVX2) + NVIDIA GPU (PTX) + Hybrid Engine");
+    println!("================================================================================");
+    let rt = match CudaRuntime::try_init() {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("  No CUDA GPU available on this machine ({e}).");
+            eprintln!("  You can still inspect generated PTX with: `noema ptx <file.nma>`");
+            return;
+        }
+    };
+    let cpu_threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(12))
+        .unwrap_or(8);
+    println!(
+        "  CPU : Multi-Core x86-64 AVX2 ({cpu_threads} worker threads) | Zero external crates"
+    );
+    println!(
+        "  GPU : {} ({} SMs, sm_{}{}, {} MiB VRAM) via zero-dep nvcuda.dll/libcuda.so",
+        rt.info.name, rt.info.sm_count, rt.info.sm_major, rt.info.sm_minor, rt.info.total_vram_mb
+    );
+    println!("  Compiling same .nma graphs to x86-64 AVX2 + NVIDIA PTX ({}) and verifying bit-exact parity...", rt.info.sm_target());
+
+    let fast_sched = LoopSchedule {
+        unroll: 4,
+        accumulators: 4,
+        use_bmi: true,
+        use_lea: true,
+        prefetch_dist: 256,
+        vectorize_avx2: true,
+    };
+    let (div13_g, _) = superoptimize(&build_naive_div13_mix().graph, CostModel::default());
+    let div13_prog = Program::array_fold(0, CombineOp::Xor, fast_sched, div13_g);
+    let (clamp_g, _) = superoptimize(&build_naive_clamp_affine().graph, CostModel::default());
+    let clamp_prog = Program::array_fold(0, CombineOp::Add, fast_sched, clamp_g);
+    let json_prog = Program::byte_scan(ByteScanKind::CountJsonStructural, fast_sched);
+    let dot_prog = Program::dot_i8(fast_sched);
+
+    match run_heterogeneous_showcase(&rt, &div13_prog, &clamp_prog, &json_prog, &dot_prog) {
+        Ok(rows) => {
+            print_hetero_table(&rows);
+            println!("\n  All GPU PTX & Hybrid CPU+GPU outputs verified BIT-EXACT against x86-64 AVX2 CPU!");
+        }
+        Err(e) => {
+            eprintln!("  [GPU ERROR] {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn cmd_ptx(nma_path: &str, sm_target: &str) {
+    if nma_path == "--gemm" || nma_path == "gemm" {
+        println!("// NOEMA Quantized AI GemmI8 (16x16 Bank-Conflict-Free Tiled dp4a.s32.s32) -> NVIDIA PTX ({sm_target})");
+        print!("{}", compile_gemm_i8_ptx(sm_target));
+        return;
+    }
+    let data = fs::read(nma_path).unwrap_or_else(|e| panic!("failed reading {nma_path}: {e}"));
+    let prog = decode_program(&data).unwrap_or_else(|e| panic!("failed decoding {nma_path}: {e}"));
+    let ptx = match &prog.kind {
+        ir::ProgramKind::ArrayFold { .. } => compile_array_fold_ptx(&prog, sm_target, 256)
+            .unwrap_or_else(|e| panic!("PTX compile error: {e}")),
+        ir::ProgramKind::ByteScan { mode, .. } => compile_byte_scan_ptx(*mode, sm_target, 256),
+        ir::ProgramKind::DotI8 { .. } => compile_dot_i8_ptx(sm_target, 256),
+        other => {
+            eprintln!("PTX lowering currently supports ArrayFold, ByteScan, and DotI8 (got {other:?}).");
+            std::process::exit(1);
+        }
+    };
+    println!("// NOEMA .nma -> NVIDIA PTX ({sm_target}) | source={nma_path} | Merkle={}", prog.root_hash());
+    print!("{ptx}");
 }
 
 fn cmd_synth(contract_path: &str, out_path: &str) {
@@ -852,6 +998,12 @@ fn main() {
                 args.get(3).expect("missing contract path")
             };
             cmd_verify(nma, contract);
+        }
+        Some("gpu") => cmd_gpu(),
+        Some("ptx") => {
+            let nma = args.get(2).expect("Usage: noema ptx <file.nma> [sm_89]");
+            let sm = args.get(3).map(|s| s.as_str()).unwrap_or("sm_89");
+            cmd_ptx(nma, sm);
         }
         Some("train") => {
             let out = if args.get(2).map(|s| s.as_str()) == Some("-o") {
@@ -1129,5 +1281,112 @@ mod tests {
         let comp = lib.compress_graph(&g);
         let exp = lib.expand_graph(&comp);
         assert_eq!(exp.root_hash(), g.root_hash());
+    }
+
+    #[test]
+    fn test_ptx_codegen_all_kernels() {
+        let (div13_g, _) = superoptimize(&build_naive_div13_mix().graph, CostModel::default());
+        let div13_prog = Program::array_fold(0, CombineOp::Xor, LoopSchedule::default(), div13_g);
+        let ptx_fold = compile_array_fold_ptx(&div13_prog, "sm_89", 256).unwrap();
+        assert!(ptx_fold.contains(".visible .entry noema_gpu_fold"));
+        assert!(ptx_fold.contains("mul.hi.u64"));
+        assert!(ptx_fold.contains("bar.sync 0"));
+
+        let ptx_json = compile_byte_scan_ptx(ByteScanKind::CountJsonStructural, "sm_89", 256);
+        assert!(ptx_json.contains(".visible .entry noema_gpu_bytescan"));
+        assert!(ptx_json.contains("popc.b32"));
+
+        let ptx_dot = compile_dot_i8_ptx("sm_89", 256);
+        assert!(ptx_dot.contains("dp4a.s32.s32"));
+
+        let ptx_gemm = compile_gemm_i8_ptx("sm_89");
+        assert!(ptx_gemm.contains("smW[272]"));
+        assert!(ptx_gemm.contains("dp4a.s32.s32"));
+    }
+
+    #[test]
+    fn test_live_cuda_gpu_bit_exact_if_available() {
+        let Ok(rt) = CudaRuntime::try_init() else {
+            // Gracefully skip execution on CPU-only CI hosts
+            return;
+        };
+        let sm = rt.info.sm_target();
+        let sched = LoopSchedule {
+            unroll: 4,
+            accumulators: 4,
+            use_bmi: true,
+            use_lea: true,
+            prefetch_dist: 0,
+            vectorize_avx2: true,
+        };
+        // 1. ArrayFold div13_mix live GPU vs CPU
+        let (div13_g, _) = superoptimize(&build_naive_div13_mix().graph, CostModel::default());
+        let div13_prog = Program::array_fold(0, CombineOp::Xor, sched, div13_g);
+        let ptx = compile_array_fold_ptx(&div13_prog, &sm, 256).unwrap();
+        let k_fold = rt.load_ptx(&ptx, "noema_gpu_fold").unwrap();
+        let data: Vec<i64> = (0..16384i64).map(|i| i.wrapping_mul(1234567)).collect();
+        let cpu_res = compile_program(&div13_prog, false).unwrap().as_array_fn()(data.as_ptr(), data.len(), 0, 0);
+        let d_in = rt.alloc_bytes(data.len() * 8).unwrap();
+        let d_out = rt.alloc_bytes(64 * 8).unwrap();
+        rt.copy_htod(&d_in, &data).unwrap();
+        let mut p_in = d_in.ptr;
+        let mut p_len = data.len() as u64;
+        let mut p0 = 0i64;
+        let mut p1 = 0i64;
+        let mut p_out = d_out.ptr;
+        let mut args: [*mut std::ffi::c_void; 5] = [
+            &mut p_in as *mut _ as *mut _,
+            &mut p_len as *mut _ as *mut _,
+            &mut p0 as *mut _ as *mut _,
+            &mut p1 as *mut _ as *mut _,
+            &mut p_out as *mut _ as *mut _,
+        ];
+        k_fold.launch(64, 256, std::ptr::null_mut(), &mut args).unwrap();
+        rt.sync().unwrap();
+        let mut partials = vec![0i64; 64];
+        rt.copy_dtoh(&mut partials, &d_out).unwrap();
+        let gpu_res = partials.into_iter().fold(0i64, |a, b| a ^ b);
+        assert_eq!(gpu_res, cpu_res, "Live CUDA ArrayFold mismatch!");
+
+        // 2. Tiled dp4a GemmI8 live GPU vs CPU (non-multiple-of-16 edge dimensions M=37, N=29, K=128!)
+        let (m, n, k) = (37usize, 29usize, 128usize);
+        let w: Vec<i8> = (0..m * k).map(|i| ((i * 7) % 13) as i8 - 6).collect();
+        let x: Vec<i8> = (0..n * k).map(|i| ((i * 11) % 13) as i8 - 6).collect();
+        let mut expected = vec![0i64; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut s = 0i64;
+                for j in 0..k {
+                    s += (w[r * k + j] as i64) * (x[c * k + j] as i64);
+                }
+                expected[r * n + c] = s;
+            }
+        }
+        let k_gemm = rt.load_ptx(&compile_gemm_i8_ptx(&sm), "noema_gpu_gemm_i8").unwrap();
+        let d_w = rt.alloc_bytes(w.len()).unwrap();
+        let d_x = rt.alloc_bytes(x.len()).unwrap();
+        let d_c = rt.alloc_bytes(m * n * 8).unwrap();
+        rt.copy_htod(&d_w, &w).unwrap();
+        rt.copy_htod(&d_x, &x).unwrap();
+        let mut pw = d_w.ptr;
+        let mut px = d_x.ptr;
+        let mut pc = d_c.ptr;
+        let mut pm = m as u32;
+        let mut pn = n as u32;
+        let mut pk4 = (k / 4) as u32;
+        let grid = (((m + 15) / 16) * ((n + 15) / 16)) as u32;
+        let mut gargs: [*mut std::ffi::c_void; 6] = [
+            &mut pw as *mut _ as *mut _,
+            &mut px as *mut _ as *mut _,
+            &mut pc as *mut _ as *mut _,
+            &mut pm as *mut _ as *mut _,
+            &mut pn as *mut _ as *mut _,
+            &mut pk4 as *mut _ as *mut _,
+        ];
+        k_gemm.launch(grid, 256, std::ptr::null_mut(), &mut gargs).unwrap();
+        rt.sync().unwrap();
+        let mut got = vec![0i64; m * n];
+        rt.copy_dtoh(&mut got, &d_c).unwrap();
+        assert_eq!(got, expected, "Live CUDA tiled dp4a GemmI8 edge-size mismatch!");
     }
 }
