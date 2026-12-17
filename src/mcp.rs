@@ -10,15 +10,18 @@ use std::io::{self, BufRead, Write};
 use std::path::Path;
 
 use crate::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
+use crate::autotune::run_gpu_autotuner;
 use crate::codec::{decode_program, encode_program};
 use crate::contract_dsl::{ContractSpec, parse_contract_str};
 use crate::cuda_rt::CudaRuntime;
 use crate::egraph::{CostModel, superoptimize};
+use crate::eval::eval_scalar;
 use crate::evolution::{synthesize_scalar, synthesize_sort_network};
 use crate::gpu_ptx::{
     compile_array_fold_ptx, compile_array_map_f32_ptx, compile_byte_scan_ptx, compile_dot_i8_ptx,
     compile_gemm_i8_tc_v2_ptx, compile_gemm_w4a8_tensorcore_ptx,
 };
+use crate::gpu_synth::gpu_synthesize_contract;
 use crate::ir::{CombineOp, Graph, LoopSchedule, Op, Program, ProgramKind};
 use crate::spirv::{
     compile_array_fold_spirv, compile_array_map_f32_spirv, compile_gemm_i8_spirv,
@@ -26,6 +29,7 @@ use crate::spirv::{
 };
 use crate::verifier::ProofStatus;
 use crate::vulkan_rt::VulkanComputeRuntime;
+use crate::wasm::compile_program_wasm;
 use crate::x86_64::{CpuCaps, compile_program};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -441,7 +445,7 @@ fn tool_hw_info() -> Result<String, String> {
          - x86-64 ISA   : AVX2={} FMA3={} BMI1={} BMI2={} POPCNT={} LZCNT={}\n\
          - NVIDIA CUDA  : {cuda_str}\n\
          - Khronos Vulkan: {vk_str}\n\
-         - Compilers    : x86-64/AVX2 JIT+AOT, ARM64/AArch64 (ELF64+Mach-O), NVIDIA PTX (dp4a + Tensor Core cp.async + W4A8), Vulkan SPIR-V 1.0",
+         - Compilers    : x86-64/AVX2 JIT+AOT, ARM64/AArch64 (ELF64+Mach-O), NVIDIA PTX (dp4a + Tensor Core cp.async + Epilogue Fusion + W4A8), Vulkan SPIR-V 1.0, WebAssembly 1.0 (.wasm), GGUF Q4_0/Q8_0 LLM",
         caps.avx2, caps.fma3, caps.bmi1, caps.bmi2, caps.popcnt, caps.lzcnt
     ))
 }
@@ -562,6 +566,7 @@ fn tool_inspect(args: &JsonValue) -> Result<String, String> {
     }
     let x86_bytes = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
     let arm_bytes = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
+    let wasm_bytes = compile_program_wasm(&prog, "noema_kernel").map(|w| w.len()).unwrap_or(0);
     Ok(format!(
         "NOEMA Binary Graph Inspection\n\
          - Merkle Hash  : {}\n\
@@ -569,7 +574,7 @@ fn tool_inspect(args: &JsonValue) -> Result<String, String> {
          - Binary Size  : {} bytes\n\
          - Arity/Outputs: arity={}, outputs={:?}\n\
          - E-Graph Opt  : {} -> {} nodes ({} e-classes, {} iters)\n\
-         - Native Sizes : x86-64={} B, ARM64={} B\n\
+         - Native Sizes : x86-64={} B, ARM64={} B, Wasm={} B\n\
          - SSA DAG:\n{}",
         prog.root_hash().short_hex(),
         prog.kind,
@@ -582,6 +587,7 @@ fn tool_inspect(args: &JsonValue) -> Result<String, String> {
         eg_stats.iterations,
         x86_bytes,
         arm_bytes,
+        wasm_bytes,
         nodes_str.trim_end()
     ))
 }
@@ -590,7 +596,7 @@ fn tool_compile_target(args: &JsonValue) -> Result<String, String> {
     let target = args
         .get("target")
         .and_then(|v| v.as_str())
-        .ok_or("missing required 'target' (x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, spirv)")?;
+        .ok_or("missing required 'target' (x86_64, arm64, arm64-elf, arm64-macho, ptx, ptx-tc-v2, ptx-w4a8, spirv, spirv-gemm, wasm)")?;
     let out_path = args.get("output_path").and_then(|v| v.as_str());
 
     match target {
@@ -735,9 +741,130 @@ fn tool_compile_target(args: &JsonValue) -> Result<String, String> {
                 words[0]
             ))
         }
+        "wasm" => {
+            let wasm = compile_program_wasm(&prog, sym)?;
+            if let Some(p) = out_path {
+                fs::write(p, &wasm).map_err(|e| format!("write failed: {e}"))?;
+            }
+            Ok(format!(
+                "Compiled NOEMA graph {} to WebAssembly 1.0 binary (.wasm, {} bytes, export='{sym}', magic=\\0asm).\nHex: {}",
+                prog.root_hash().short_hex(),
+                wasm.len(),
+                hex_encode(&wasm)
+            ))
+        }
         other => Err(format!(
-            "unsupported target '{other}'. Supported: x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, spirv"
+            "unsupported target '{other}'. Supported: x86_64, arm64, arm64-elf, arm64-macho, ptx, ptx-tc-v2, ptx-w4a8, spirv, spirv-gemm, wasm"
         )),
+    }
+}
+
+fn tool_eval_nma(args: &JsonValue) -> Result<String, String> {
+    let prog = load_program_from_args(args)?;
+    let input_vals: Vec<i64> = match args.get("args") {
+        Some(JsonValue::Array(items)) => items
+            .iter()
+            .map(|v| v.as_i64().ok_or_else(|| "all elements in 'args' must be integers".to_string()))
+            .collect::<Result<Vec<_>, _>>()?,
+        Some(_) => return Err("'args' must be a JSON array of 64-bit integers".into()),
+        None => vec![0i64; prog.graph.arity as usize],
+    };
+    if input_vals.len() < prog.graph.arity as usize {
+        return Err(format!(
+            "graph requires {} arguments, got {}",
+            prog.graph.arity,
+            input_vals.len()
+        ));
+    }
+    let out = eval_scalar(&prog.graph, &input_vals);
+    Ok(format!(
+        "NOEMA Concrete Evaluation\n\
+         - Merkle Hash : {}\n\
+         - Inputs      : {:?}\n\
+         - Output i64  : {} (0x{:016x})",
+        prog.root_hash().short_hex(),
+        &input_vals[..prog.graph.arity as usize],
+        out,
+        out as u64
+    ))
+}
+
+fn tool_gpu_synth(args: &JsonValue) -> Result<String, String> {
+    let spec = if let Some(text) = args.get("contract_text").and_then(|v| v.as_str()) {
+        parse_contract_str(text)?
+    } else if let Some(preset) = args.get("preset").and_then(|v| v.as_str()) {
+        build_preset_contract(preset)?
+    } else {
+        return Err("provide 'contract_text' or 'preset'".into());
+    };
+    let contract = spec
+        .to_verifier_contract()
+        .ok_or("noema_gpu_synth requires a scalar boundary contract")?;
+    let cands_per_gen = args.get("candidates_per_gen").and_then(|v| v.as_i64()).unwrap_or(262_144).clamp(1024, 2_097_152) as u32;
+    let max_gens = args.get("max_generations").and_then(|v| v.as_i64()).unwrap_or(24).clamp(1, 200) as usize;
+
+    if let Ok(rt) = CudaRuntime::try_init() {
+        let rep = gpu_synthesize_contract(&rt, &contract, None, cands_per_gen, max_gens)?;
+        if let Some(g) = rep.graph {
+            let prog = Program::scalar(g);
+            let bytes = encode_program(&prog);
+            return Ok(format!(
+                "NOEMA GPU-Parallel Synthesis Succeeded ({} on {})\n\
+                 - Merkle Hash  : {}\n\
+                 - Proof Status : {}\n\
+                 - Throughput   : {:.2}B prefix programs/sec ({} evals in {:.2} ms, {} gens)\n\
+                 - Graph Nodes  : {} ({} bytes .nma)\n\
+                 - .nma Hex     : {}",
+                spec.name(),
+                rt.info.name,
+                prog.root_hash().short_hex(),
+                rep.proof.map(|p| format!("{p}")).unwrap_or_else(|| "UNPROVED".into()),
+                rep.prefix_programs_per_sec / 1e9,
+                rep.prefix_programs_evaluated,
+                rep.total_ms,
+                rep.generations,
+                prog.graph.nodes.len(),
+                bytes.len(),
+                hex_encode(&bytes)
+            ));
+        }
+        return Ok(format!(
+            "NOEMA GPU-Parallel Synthesis finished ({} gens, {:.2}% best bit accuracy) without exact convergence.",
+            rep.generations,
+            rep.best_bit_accuracy * 100.0
+        ));
+    }
+
+    // Graceful CPU CEGIS fallback when no CUDA GPU is attached
+    let mut cpu_args = args.clone();
+    if let JsonValue::Object(ref mut entries) = cpu_args {
+        if !entries.iter().any(|(k, _)| k == "max_ops") {
+            entries.push(("max_ops".into(), JsonValue::Int(5)));
+        }
+    }
+    let res = tool_synth(&cpu_args)?;
+    Ok(format!("[No NVIDIA CUDA GPU detected — fell back to CPU CEGIS + 64-bit SAT]\n{res}"))
+}
+
+fn tool_autotune() -> Result<String, String> {
+    match run_gpu_autotuner(None) {
+        Ok(plan) => {
+            let mut out = String::from("NOEMA Autonomous GPU Auto-Tuner Results\n");
+            for r in &plan {
+                out.push_str(&format!(
+                    "- {:<22} | winner={} ({:.1} TOPS) | dp4a={:.2}ms tc_v1={} tc_v2={} fused_nma={}\n",
+                    r.shape_label,
+                    r.winner,
+                    r.winner_tops,
+                    r.dp4a_ms,
+                    r.tc_v1_ms.map(|v| format!("{v:.2}ms")).unwrap_or_else(|| "n/a".into()),
+                    r.tc_v2_ms.map(|v| format!("{v:.2}ms")).unwrap_or_else(|| "n/a".into()),
+                    r.fused_epilogue_ms.map(|v| format!("{v:.2}ms")).unwrap_or_else(|| "n/a".into()),
+                ));
+            }
+            Ok(out.trim_end().to_string())
+        }
+        Err(e) => Ok(format!("NOEMA GPU Auto-Tuner skipped (no CUDA GPU available: {e})")),
     }
 }
 
@@ -852,7 +979,7 @@ fn tool_definitions() -> JsonValue {
             (
                 "description",
                 JsonValue::Str(
-                    "Compile a NOEMA .nma graph (or preset) to native bare-metal code: x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, or spirv."
+                    "Compile a NOEMA .nma graph (or preset) to native bare-metal code: x86_64, arm64, arm64-elf, arm64-macho, ptx, ptx-tc-v2, ptx-w4a8, spirv, spirv-gemm, or wasm (WebAssembly 1.0)."
                         .into(),
                 ),
             ),
@@ -863,7 +990,7 @@ fn tool_definitions() -> JsonValue {
                     (
                         "properties",
                         JsonValue::obj(vec![
-                            ("target", str_prop("Target backend: x86_64, arm64, arm64-elf, ptx, ptx-tc-v2, ptx-w4a8, spirv")),
+                            ("target", str_prop("Target backend: x86_64, arm64, arm64-elf, arm64-macho, ptx, ptx-tc-v2, ptx-w4a8, spirv, spirv-gemm, wasm")),
                             ("nma_path", str_prop("Path to .nma binary file")),
                             ("nma_hex", str_prop("Hex-encoded .nma binary bytes")),
                             ("preset", str_prop("Built-in preset name")),
@@ -872,6 +999,80 @@ fn tool_definitions() -> JsonValue {
                         ]),
                     ),
                     ("required", JsonValue::Array(vec![JsonValue::Str("target".into())])),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_eval_nma".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Evaluate a NOEMA .nma binary graph (or preset) on concrete 64-bit integer arguments and return exact output."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("nma_path", str_prop("Path to .nma binary file")),
+                            ("nma_hex", str_prop("Hex-encoded .nma binary bytes")),
+                            ("preset", str_prop("Built-in preset name")),
+                            (
+                                "args",
+                                JsonValue::obj(vec![
+                                    ("type", JsonValue::Str("array".into())),
+                                    ("items", JsonValue::obj(vec![("type", JsonValue::Str("integer".into()))])),
+                                    ("description", JsonValue::Str("Array of 64-bit integer inputs".into())),
+                                ]),
+                            ),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_gpu_synth".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Synthesize a NOEMA .nma graph using GPU-parallel PTX evolutionary search on NVIDIA CUDA GPUs (with automatic CPU CEGIS fallback) and prove equivalence via 64-bit CDCL SAT."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("contract_text", str_prop("Inline .nmac boundary contract")),
+                            ("preset", str_prop("Built-in preset: clear_lsb, bit_parity, masked_blend, avg_u64, clamp")),
+                            ("candidates_per_gen", int_prop("GPU threads per generation (default 262144)")),
+                            ("max_generations", int_prop("Maximum evolutionary generations (default 24)")),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_autotune".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Run the autonomous hardware GPU Auto-Tuner across dp4a, Tensor Core v1/v2, W4A8, and fused .nma epilogue kernels, reporting TOPS and optimal dispatch plan."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    ("properties", JsonValue::obj(vec![])),
                 ]),
             ),
         ]),
@@ -959,6 +1160,9 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
                 "noema_verify" => tool_verify(&args),
                 "noema_inspect" => tool_inspect(&args),
                 "noema_compile_target" => tool_compile_target(&args),
+                "noema_eval_nma" => tool_eval_nma(&args),
+                "noema_gpu_synth" => tool_gpu_synth(&args),
+                "noema_autotune" => tool_autotune(),
                 other => return Some(jsonrpc_err(id, -32602, &format!("Unknown tool '{other}'"))),
             };
             let (text, is_err) = match outcome {

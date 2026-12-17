@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "noema": {
+      "command": "noema",
+      "args": ["mcp"],
+      "description": "NOEMA zero-dependency post-human binary graph synthesizer, 64-bit CDCL SAT prover, E-Graph superoptimizer, GPU autotuner, and 5-target bare-metal compiler (x86-64/AVX2, ARM64/NEON, NVIDIA PTX, Vulkan SPIR-V, WebAssembly 1.0)."
+    }
+  }
+}

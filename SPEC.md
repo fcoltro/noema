@@ -1,4 +1,4 @@
-# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.4)
+# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.6)
 
 This document formally specifies the **`.nma`** non-text binary program wire format, the **128-bit Merkle content addressing** scheme, the **`.nmap`** neural policy weight format, and the **`.nmac`** Boundary Contract DSL.
 
@@ -107,13 +107,16 @@ Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution 
 
 ---
 
-## 6. Native Agent Protocol (`noema mcp`) & Multi-Target Emission (v0.5)
+## 6. Native Agent Protocol (`noema mcp`), WebAssembly 1.0 & Formal Safety Gates (v0.6)
 
-- **Model Context Protocol (`MCP 2024-11-05`):** `noema mcp` serves newline-delimited JSON-RPC 2.0 over stdio with zero external crates, exposing `noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, and `noema_compile_target`.
-- **Native Object Formats:**
+- **Model Context Protocol (`MCP 2024-11-05`):** `noema mcp` serves newline-delimited JSON-RPC 2.0 over stdio with zero external crates, exposing **8 tools**: `noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, `noema_compile_target` (including `wasm`!), `noema_eval_nma`, `noema_gpu_synth`, and `noema_autotune`. Ready-to-use client configuration is shipped in `examples/mcp_config.json`.
+- **5-Target Native & Portable Binary Emission:**
   - Windows x86-64: Zero-linker PE32+ `.dll` and COFF `.obj`
   - Linux x86-64 / ARM64: ELF64 `ET_REL` (`EM_X86_64 = 62`, `EM_AARCH64 = 183`)
-  - Apple Silicon macOS ARM64: Mach-O 64-bit `MH_OBJECT` (`MH_MAGIC_64 = 0xFEEDFACF`, `CPU_TYPE_ARM64 = 0x0100000C`, `__TEXT,__text`, `LC_BUILD_VERSION`, `LC_SYMTAB` with `_symbol` C ABI prefix)
-  - NVIDIA GPU: PTX 7.8 (`dp4a.s32.s32`, double-buffered `cp.async.cg.shared.global` `mma.sync.aligned.m16n8k32`, packed 4-bit `W4A8`, fused Transformer kernels, and register-resident 64-bit `.nma` synthesis VM)
+  - Apple Silicon macOS ARM64: Mach-O 64-bit `MH_OBJECT` (`MH_MAGIC_64 = 0xFEEDFACF`, `CPU_TYPE_ARM64 = 0x0100000C`, `__TEXT,__text`, `LC_BUILD_VERSION`, `LC_SYMTAB`)
+  - NVIDIA GPU: PTX 7.8 (`dp4a.s32.s32`, double-buffered `cp.async.cg.shared.global` `mma.sync.aligned.m16n8k32` with general register-resident `.nma` epilogue fusion, packed 4-bit `W4A8`, native GGUF `Q4_0`/`Q8_0`/`F32` GQA Transformer kernels, and register-resident 64-bit `.nma` synthesis VM)
   - Cross-Vendor GPU: Khronos Vulkan SPIR-V 1.0 (`ArrayMapF32`, 64-bit workgroup-reduction `ArrayFold`, universal `GemmI8`)
+  - Portable Web / Edge Runtime: **WebAssembly 1.0 (`.wasm`, `\0asm\x01\0\0\0`)** emitting spec-compliant Type/Function/Memory/Export/Code LEB128 sections for `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, and `ArrayMapF32`.
+- **GGUF v2/v3 Pretrained LLM Ingestion (`src/gguf.rs`):** Supports GGML tensor types `F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, SentencePiece & GPT-2 byte-level BPE vocabularies, Grouped-Query Attention (GQA), Llama & NeoX split-half RoPE, and `temperature`/`top-p` streaming (`noema chat`).
+- **Multi-Stage Pipeline Deforestation & SAT Overflow Prover (`src/pipeline.rs`, `src/sat.rs`):** Automatically fuses `MapI64* → FilterI64* → FoldI64` and `MapF32*` chains into single zero-allocation `.nma` kernels gated by 64-bit CDCL SAT equivalence proofs, 64-bit CDCL SAT bounded `NoSignedOverflow` proofs (`prove_no_signed_overflow`), and static `MemorySafetyContract` proofs.
 

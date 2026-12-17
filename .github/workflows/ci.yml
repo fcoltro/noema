@@ -22,13 +22,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Run formal verification, SAT, LLM, MCP, ARM64/NEON, SPIR-V & JIT test suite
+      - name: Run formal verification, SAT, GGUF, LLM, MCP, ARM64/NEON, SPIR-V, Wasm & Pipeline test suite
         run: cargo test --release -- --nocapture
 
-      - name: Run NOEMA v0.5 native arena
+      - name: Run NOEMA v0.6 native arena
         run: cargo run --release
 
-      - name: Verify .nmac CLI, PTX Tensor Core V2/W4A8, ARM64 ELF64/Mach-O, SPIR-V, MCP & Python SDK
+      - name: Verify .nmac CLI, PTX Tensor Core V2/W4A8, ARM64 ELF64/Mach-O, SPIR-V, Wasm, Pipeline, 8-tool MCP, Packaging & Python SDK
         shell: bash
         run: |
           ./target/release/noema synth examples/masked_blend.nmac -o artifacts/ci_blend.nma
@@ -40,7 +40,10 @@ jobs:
           ./target/release/noema arm64 artifacts/ci_blend.nma -o artifacts/ci_arm64_elf.o
           ./target/release/noema arm64 artifacts/ci_blend.nma --macho -o artifacts/ci_arm64_macho.o
           ./target/release/noema spirv --gemm -o artifacts/ci_gemm.spv
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n' | ./target/release/noema mcp | grep -q "noema_synth"
+          ./target/release/noema wasm artifacts/ci_blend.nma -o artifacts/ci_blend.wasm --export blend
+          ./target/release/noema pipeline | grep -q "SAT PROVED (0 signed overflows in domain)"
+          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"noema_eval_nma","arguments":{"preset":"masked_blend","args":[65280,255,3855]}}}\n' | ./target/release/noema mcp | grep -q "61455"
+          cargo package --allow-dirty --list | grep -q "src/wasm.rs"
           PYTHONPATH=python python3 -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')" || PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')"
 
       - name: Verify live Python FFI against zero-linker Windows PE32+ DLL

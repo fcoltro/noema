@@ -1451,3 +1451,170 @@ pub fn compile_gemm_w4a8_tensorcore_ptx(sm_target: &str) -> String {
     ptx.push_str("    ret;\n}\n");
     ptx
 }
+
+/// Compile **General `.nma` Epilogue-Fused Tensor Core GEMM** (`128x64x64` double-buffered `cp.async`
+/// + `mma.sync.aligned.m16n8k32` + arbitrary `.nma` `f32` activation/post-op `Graph` in registers!).
+///
+/// Converts each `s32` Tensor Core accumulator directly in registers via `acc * scale + bias[row]`,
+/// evaluates ANY `.nma` `f32` DAG (`ReLU`, `HardSwish`, `Clamp`, `Fma`, `Sqrt`, `Abs`, etc.)
+/// with ZERO extra VRAM passes, and writes `f32` directly to `p_out_f32`!
+pub fn compile_gemm_i8_fused_epilogue_ptx(
+    epilogue: &Graph,
+    sm_target: &str,
+) -> Result<String, String> {
+    let g = epilogue.compact();
+    if g.outputs.is_empty() {
+        return Err("epilogue graph has no output".into());
+    }
+    for op in &g.nodes {
+        match op {
+            Op::Arg(0..=2)
+            | Op::FConst(_)
+            | Op::FAdd(_, _)
+            | Op::FSub(_, _)
+            | Op::FMul(_, _)
+            | Op::FDiv(_, _)
+            | Op::FFma(_, _, _)
+            | Op::FNeg(_)
+            | Op::FAbs(_)
+            | Op::FSqrt(_)
+            | Op::FMin(_, _)
+            | Op::FMax(_, _) => {}
+            other => {
+                return Err(format!(
+                    "unsupported op {other:?} in Tensor Core .nma epilogue graph"
+                ));
+            }
+        }
+    }
+
+    let base = compile_gemm_i8_tc_v2_ptx(sm_target);
+    let split_marker = "L_DONE:\n";
+    let body_idx = base
+        .find(split_marker)
+        .ok_or("internal error: missing L_DONE marker in TC-V2 PTX")?;
+    let mut header_and_loop = base[..body_idx].to_string();
+
+    header_and_loop = header_and_loop.replace(
+        ".visible .entry noema_gpu_gemm_i8_tc_v2(\n\
+             .param .u64 p_w,\n\
+             .param .u64 p_x,\n\
+             .param .u64 p_out,\n\
+             .param .u32 p_m,\n\
+             .param .u32 p_n,\n\
+             .param .u32 p_k4,\n\
+             .param .u32 p_fuse_relu\n\
+         )",
+        ".visible .entry noema_gpu_gemm_i8_tc_epilogue(\n\
+             .param .u64 p_w,\n\
+             .param .u64 p_x,\n\
+             .param .u64 p_bias,\n\
+             .param .u64 p_out,\n\
+             .param .u32 p_m,\n\
+             .param .u32 p_n,\n\
+             .param .u32 p_k4,\n\
+             .param .f32 p_scale,\n\
+             .param .f32 p_p0,\n\
+             .param .f32 p_p1\n\
+         )",
+    );
+
+    let n_nodes = g.nodes.len().max(1);
+    header_and_loop = header_and_loop.replace(
+        ".reg .s64 %sum64;\n",
+        &format!(
+            ".reg .u64 %pbias;\n\
+             .reg .f32 %f_scale, %f_p0, %f_p1, %f_bias, %ef<{n_nodes}>;\n\
+             .reg .pred %p_has_bias;\n"
+        ),
+    );
+    header_and_loop = header_and_loop.replace(
+        "ld.param.u32 %fuse_relu, [p_fuse_relu];\n",
+        "ld.param.u64 %pbias, [p_bias];\n\
+             ld.param.f32 %f_scale, [p_scale];\n\
+             ld.param.f32 %f_p0, [p_p0];\n\
+             ld.param.f32 %f_p1, [p_p1];\n",
+    );
+
+    let mut ptx = header_and_loop;
+    ptx.push_str(
+        "L_DONE:\n\
+         setp.ne.u64 %p_has_bias, %pbias, 0;\n",
+    );
+
+    let quads = [
+        (0u32, 0u32, ["%c00_0", "%c00_1", "%c00_2", "%c00_3"]),
+        (0u32, 8u32, ["%c01_0", "%c01_1", "%c01_2", "%c01_3"]),
+        (0u32, 16u32, ["%c02_0", "%c02_1", "%c02_2", "%c02_3"]),
+        (0u32, 24u32, ["%c03_0", "%c03_1", "%c03_2", "%c03_3"]),
+        (16u32, 0u32, ["%c10_0", "%c10_1", "%c10_2", "%c10_3"]),
+        (16u32, 8u32, ["%c11_0", "%c11_1", "%c11_2", "%c11_3"]),
+        (16u32, 16u32, ["%c12_0", "%c12_1", "%c12_2", "%c12_3"]),
+        (16u32, 24u32, ["%c13_0", "%c13_1", "%c13_2", "%c13_3"]),
+    ];
+    let out_node = g.outputs[0] as usize;
+    let mut lbl = 0u32;
+    for (m_off, n_off, regs) in quads {
+        let entries = [
+            (m_off, n_off, regs[0], 0u32),
+            (m_off, n_off, regs[1], 1u32),
+            (m_off + 8, n_off, regs[2], 0u32),
+            (m_off + 8, n_off, regs[3], 1u32),
+        ];
+        for (ro, no, reg, col_add) in entries {
+            lbl += 1;
+            ptx.push_str(&format!(
+                "    add.u32 %out_r, %bm, %wm0;\n\
+                     add.u32 %out_r, %out_r, %gid;\n\
+                     add.u32 %out_r, %out_r, {ro};\n\
+                     shl.b32 %out_c, %tg, 1;\n\
+                     add.u32 %out_c, %out_c, %bn;\n\
+                     add.u32 %out_c, %out_c, %wn0;\n\
+                     add.u32 %out_c, %out_c, {};\n\
+                     setp.lt.u32 %p_r, %out_r, %m;\n\
+                     setp.lt.u32 %p_c, %out_c, %n;\n\
+                     and.pred %p_ok, %p_r, %p_c;\n\
+                     @!%p_ok bra L_EP_{lbl};\n\
+                     cvt.rn.f32.s32 %f_bias, {reg};\n\
+                     mul.f32 %f_bias, %f_bias, %f_scale;\n\
+                     @!%p_has_bias bra L_EP_NB_{lbl};\n\
+                     mul.wide.u32 %g_off, %out_r, 4;\n\
+                     add.u64 %g_addr, %pbias, %g_off;\n\
+                     ld.global.f32 %ef0, [%g_addr];\n\
+                     add.f32 %f_bias, %f_bias, %ef0;\n\
+                 L_EP_NB_{lbl}:\n",
+                no + col_add
+            ));
+            for (ni, op) in g.nodes.iter().enumerate() {
+                match *op {
+                    Op::Arg(0) => ptx.push_str(&format!("    mov.f32 %ef{ni}, %f_bias;\n")),
+                    Op::Arg(1) => ptx.push_str(&format!("    mov.f32 %ef{ni}, %f_p0;\n")),
+                    Op::Arg(2) => ptx.push_str(&format!("    mov.f32 %ef{ni}, %f_p1;\n")),
+                    Op::FConst(bits) => ptx.push_str(&format!("    mov.f32 %ef{ni}, 0f{bits:08x};\n")),
+                    Op::FAdd(a, b) => ptx.push_str(&format!("    add.f32 %ef{ni}, %ef{a}, %ef{b};\n")),
+                    Op::FSub(a, b) => ptx.push_str(&format!("    sub.f32 %ef{ni}, %ef{a}, %ef{b};\n")),
+                    Op::FMul(a, b) => ptx.push_str(&format!("    mul.f32 %ef{ni}, %ef{a}, %ef{b};\n")),
+                    Op::FDiv(a, b) => ptx.push_str(&format!("    div.rn.f32 %ef{ni}, %ef{a}, %ef{b};\n")),
+                    Op::FFma(a, b, c) => ptx.push_str(&format!("    fma.rn.f32 %ef{ni}, %ef{a}, %ef{b}, %ef{c};\n")),
+                    Op::FNeg(a) => ptx.push_str(&format!("    neg.f32 %ef{ni}, %ef{a};\n")),
+                    Op::FAbs(a) => ptx.push_str(&format!("    abs.f32 %ef{ni}, %ef{a};\n")),
+                    Op::FSqrt(a) => ptx.push_str(&format!("    sqrt.rn.f32 %ef{ni}, %ef{a};\n")),
+                    Op::FMin(a, b) => ptx.push_str(&format!("    min.f32 %ef{ni}, %ef{a}, %ef{b};\n")),
+                    Op::FMax(a, b) => ptx.push_str(&format!("    max.f32 %ef{ni}, %ef{a}, %ef{b};\n")),
+                    _ => unreachable!(),
+                }
+            }
+            ptx.push_str(&format!(
+                "    mul.wide.u32 %g_off, %out_r, %n;\n\
+                     cvt.u64.u32 %tmp64, %out_c;\n\
+                     add.u64 %g_off, %g_off, %tmp64;\n\
+                     shl.b64 %g_off, %g_off, 2;\n\
+                     add.u64 %g_addr, %pout, %g_off;\n\
+                     st.global.f32 [%g_addr], %ef{out_node};\n\
+                 L_EP_{lbl}:\n"
+            ));
+        }
+    }
+    ptx.push_str("    ret;\n}\n");
+    Ok(ptx)
+}

@@ -303,7 +303,7 @@ fn emit_ptx_exec_op(out: &mut String, op_reg: &str, step: usize) {
 pub fn compile_gpu_synth_ptx(sm_target: &str) -> String {
     let mut s = String::with_capacity(24_000);
     s.push_str(&format!(
-        "// NOEMA v0.5 GPU-Parallel .nma Bytecode Evaluator & Warp-Coherent Synthesizer\n\
+        "// NOEMA v0.6 GPU-Parallel .nma Bytecode Evaluator & Warp-Coherent Synthesizer\n\
          .version 7.8\n\
          .target {sm_target}\n\
          .address_size 64\n\n"
@@ -510,15 +510,27 @@ pub fn compile_gpu_synth_ptx(sm_target: &str) -> String {
              setp.gt.u32 %p_el, %n_elites, 0;\n\
              setp.ne.and.u32 %p_el, %u32_t, 0, %p_el;\n\
              @!%p_el bra L_sr_fresh;\n\
-             // Elite mutation path: load 6 instructions of elite (warp_id % n_elites), mutate 1 op warp-wide & 1 wiring per lane\n\
+             // Elite mutation + 2-parent crossover path:
+             //  - (warp_id & 3) == 1: single-parent elite mutation (warp-wide 1 op mut + targeted wiring mut)
+             //  - (warp_id & 3) == 3: 2-parent crossover (steps 0..3 from elite A, steps 3..6 from elite B!)
              rem.u32 %el_idx, %warp_id, %n_elites;\n\
              rem.u32 %mut_step, %rng_w, 6;\n"
     );
 
     for step in 0..MAX_SYNTH_STEPS {
         let slot_lim = BASE_SLOTS + step;
+        let pick_parent = if step >= 3 {
+            "and.b32 %u32_b, %warp_id, 3;\n\
+             setp.eq.u32 %p_eq, %u32_b, 3;\n\
+             mad.lo.u32 %u32_t, %warp_id, 7, 1;\n\
+             rem.u32 %u32_t, %u32_t, %n_elites;\n\
+             selp.u32 %idx_tmp, %u32_t, %el_idx, %p_eq;\n\
+             mad.lo.u32 %u32_t, %idx_tmp, 6, "
+        } else {
+            "mad.lo.u32 %u32_t, %el_idx, 6, "
+        };
         s.push_str(&format!(
-            "    mad.lo.u32 %u32_t, %el_idx, 6, {step};\n\
+            "    {pick_parent}{step};\n\
              mul.wide.u32 %off, %u32_t, 4;\n\
              add.u64 %addr, %ptr_el, %off;\n\
              ld.global.u32 %ins{step}, [%addr];\n\
@@ -539,13 +551,16 @@ pub fn compile_gpu_synth_ptx(sm_target: &str) -> String {
              add.u64 %sm_p, %sm_obase, %off;\n\
              ld.shared.u32 %op{step}, [%sm_p];\n\
          L_em_nm{step}:\n\
-             // Per-lane operand mutation (keep lane 0 unmutated on operands for pure op-mutation)\n\
+             // Per-lane operand mutation (keep lane 0 unmutated; lanes 1..15 mutate only mut_step; lanes 16..31 broader)\n\
              setp.ne.u32 %p_eq, %lane_id, 0;\n\
              @!%p_eq bra L_em_done{step};\n\
              mul.lo.u32 %rng_t, %rng_t, 1664525;\n\
              add.u32 %rng_t, %rng_t, 1013904223;\n\
+             setp.lt.u32 %p_lt, %lane_id, 16;\n\
+             setp.ne.and.u32 %p_lt, %mut_step, {step}, %p_lt;\n\
+             @%p_lt bra L_em_done{step};\n\
              shr.u32 %u32_t, %rng_t, 28;\n\
-             setp.lt.u32 %p_lt, %u32_t, 5;\n\
+             setp.lt.u32 %p_lt, %u32_t, 8;\n\
              @!%p_lt bra L_em_done{step};\n\
              shr.u32 %u32_b, %rng_t, 16;\n\
              rem.u32 %lhs{step}, %u32_b, {slot_lim};\n\
@@ -553,6 +568,12 @@ pub fn compile_gpu_synth_ptx(sm_target: &str) -> String {
              rem.u32 %rhs{step}, %u32_b, {slot_lim};\n\
              shr.u32 %u32_b, %rng_t, 24;\n\
              rem.u32 %cnd{step}, %u32_b, {slot_lim};\n\
+             // Natural shift-by-1 affinity for bit-hacks (Shl=9, ShrU=10, ShrS=11 -> slot 4 = const 1)\n\
+             setp.ge.u32 %p_gt, %op{step}, 9;\n\
+             setp.le.and.u32 %p_gt, %op{step}, 11, %p_gt;\n\
+             and.b32 %u32_t, %rng_t, 1;\n\
+             setp.eq.and.u32 %p_gt, %u32_t, 0, %p_gt;\n\
+             selp.u32 %rhs{step}, 4, %rhs{step}, %p_gt;\n\
          L_em_done{step}:\n"
         ));
     }
@@ -608,6 +629,14 @@ pub fn compile_gpu_synth_ptx(sm_target: &str) -> String {
              L_f_keep_{reg}_{step}:\n"
             ));
         }
+        // Shift-by-1 affinity for fresh programs too (Shl=9, ShrU=10, ShrS=11 -> slot 4 = const 1 with 50% prob)
+        s.push_str(&format!(
+            "    setp.ge.u32 %p_gt, %op{step}, 9;\n\
+             setp.le.and.u32 %p_gt, %op{step}, 11, %p_gt;\n\
+             and.b32 %u32_t, %rng_t, 1;\n\
+             setp.eq.and.u32 %p_gt, %u32_t, 0, %p_gt;\n\
+             selp.u32 %rhs{step}, 4, %rhs{step}, %p_gt;\n"
+        ));
     }
 
     s.push_str("L_sr_eval:\n");
@@ -934,10 +963,12 @@ pub fn gpu_synthesize_contract(
     let mut hits_host = vec![0u32; 1024 * 8];
     let mut zero = [0u32; 1];
 
+    let zero_hit0 = [0u32; 8];
     for gen_idx in 0..max_generations {
         zero[0] = 0;
         rt.copy_htod(&d_hit_cnt, &zero)?;
         rt.copy_htod(&d_best, &zero)?;
+        rt.copy_htod(&d_hits, &zero_hit0)?;
 
         let n_elites = elites_host.len().min(max_elites) as u32;
         if n_elites > 0 {
@@ -1108,7 +1139,7 @@ pub fn gpu_synthesize_contract(
 /// graph with our 64-bit CDCL SAT Prover, and distills discoveries into `NeuralPolicy`!
 pub fn run_gpu_synth_showcase() {
     println!("================================================================================");
-    println!("  NOEMA v0.5 — GPU-Parallel .nma Program Synthesis & SAT-Verified Self-Play");
+    println!("  NOEMA v0.6 — GPU-Parallel .nma Program Synthesis & SAT-Verified Self-Play");
     println!("================================================================================");
 
     let rt = match CudaRuntime::try_init() {

@@ -6,6 +6,7 @@
 
 pub mod aot;
 pub mod arm64;
+pub mod autotune;
 pub mod bench;
 pub mod cache;
 pub mod codec;
@@ -14,6 +15,7 @@ pub mod cuda_rt;
 pub mod egraph;
 pub mod eval;
 pub mod evolution;
+pub mod gguf;
 pub mod gpu_ptx;
 pub mod gpu_synth;
 pub mod hetero;
@@ -22,6 +24,7 @@ pub mod jit;
 pub mod library;
 pub mod mcp;
 pub mod module;
+pub mod pipeline;
 pub mod policy;
 pub mod runtime;
 pub mod sat;
@@ -29,6 +32,7 @@ pub mod spirv;
 pub mod transformer;
 pub mod verifier;
 pub mod vulkan_rt;
+pub mod wasm;
 pub mod x86_64;
 
 pub use cache::MerkleCache;

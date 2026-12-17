@@ -213,7 +213,7 @@ fn save_nma(dir: &Path, name: &str, prog: &Program) -> Vec<u8> {
 #[cfg(not(target_arch = "x86_64"))]
 fn run_demo() {
     println!("================================================================================");
-    println!("  NOEMA v0.5 — Post-Human Binary Graph Language (ARM64 / Apple Silicon Native)");
+    println!("  NOEMA v0.6 — Post-Human Binary Graph Language (ARM64 / Apple Silicon Native)");
     println!("================================================================================");
     println!(
         "  Host: {}/{} | Zero external crates | Native AArch64 + 128-bit NEON JIT + Mach-O",
@@ -908,6 +908,24 @@ fn cmd_arm64(nma_path: &str, out_obj: Option<&str>, macho: bool) -> Result<(), S
     Ok(())
 }
 
+fn cmd_wasm(nma_path: &str, out_wasm: &str, export_name: &str) -> Result<(), String> {
+    let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
+    let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
+    let wasm = noema::wasm::compile_program_wasm(&prog, export_name)?;
+    if let Some(parent) = Path::new(out_wasm).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(out_wasm, &wasm).map_err(|e| format!("failed writing {out_wasm}: {e}"))?;
+    println!(
+        "Compiled `{nma_path}` ({}) -> WebAssembly 1.0 `{out_wasm}` ({} bytes, export=`{export_name}`)",
+        prog.root_hash(),
+        wasm.len()
+    );
+    Ok(())
+}
+
 fn cmd_spirv(nma_path: &str, out_spv: &str) -> Result<(), String> {
     let (label, words) = if nma_path == "--gemm" {
         ("GemmI8 (universal SPIR-V 1.0)".to_string(), compile_gemm_i8_spirv())
@@ -1173,12 +1191,57 @@ fn main() {
             cmd_gpu();
             Ok(())
         }
+        Some("autotune") => {
+            noema::autotune::run_autotune_cli();
+            Ok(())
+        }
+        Some("pipeline") => {
+            noema::pipeline::run_pipeline_cli();
+            Ok(())
+        }
         Some("gpu-synth") => {
             run_gpu_synth_showcase();
             Ok(())
         }
         Some("mcp") => run_mcp_stdio_server().map_err(|e| format!("MCP server I/O error: {e}")),
         Some("llm") => cmd_llm(),
+        Some("chat") => match args.get(2) {
+            Some(model_path) => {
+                let mut prompt = "Once upon a time".to_string();
+                let mut max_tokens = 64usize;
+                let mut temp = 0.0f32;
+                let mut top_p = 0.9f32;
+                let mut force_cpu = false;
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--max-tokens" | "-n" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                max_tokens = v.parse().unwrap_or(64);
+                            }
+                        }
+                        "--temp" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                temp = v.parse().unwrap_or(0.0);
+                            }
+                        }
+                        "--top-p" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                top_p = v.parse().unwrap_or(0.9);
+                            }
+                        }
+                        "--cpu" => force_cpu = true,
+                        other => prompt = other.to_string(),
+                    }
+                    i += 1;
+                }
+                noema::gguf::run_gguf_chat(Path::new(model_path), &prompt, max_tokens, temp, top_p, force_cpu)
+            }
+            None => Err("Usage: noema chat <model.gguf> [\"prompt\"] [--max-tokens N] [--temp T] [--top-p P] [--cpu]".into()),
+        },
         Some("ptx") => match args.get(2) {
             Some(nma) => {
                 let sm = args.get(3).map(|s| s.as_str()).unwrap_or("sm_89");
@@ -1203,6 +1266,29 @@ fn main() {
                 cmd_arm64(nma, out, macho)
             }
             None => Err("Usage: noema arm64 <file.nma> [--macho] [-o out.o]".into()),
+        },
+        Some("wasm") => match args.get(2) {
+            Some(nma) => {
+                let mut out = "out.wasm";
+                let mut sym = "noema_kernel";
+                let mut i = 3;
+                while i < args.len() {
+                    if args[i] == "-o" || args[i] == "--out" {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            out = v.as_str();
+                        }
+                    } else if args[i] == "--export" || args[i] == "--sym" {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            sym = v.as_str();
+                        }
+                    }
+                    i += 1;
+                }
+                cmd_wasm(nma, out, sym)
+            }
+            None => Err("Usage: noema wasm <file.nma> [-o out.wasm] [--export sym]".into()),
         },
         Some("spirv") => match args.get(2) {
             Some(nma) => {
@@ -2312,7 +2398,7 @@ mod tests {
             Some(noema::mcp::JsonValue::Array(arr)) => arr,
             other => panic!("expected tools array, got {other:?}"),
         };
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 8);
 
         // 4. Call noema_hw_info
         let r_hw = handle_jsonrpc_line(
@@ -2320,6 +2406,7 @@ mod tests {
         )
         .unwrap();
         assert!(r_hw.contains("Hardware Capabilities"));
+        assert!(r_hw.contains("WebAssembly 1.0"));
         assert!(r_hw.contains(r#""isError":false"#));
 
         // 5. Call noema_synth (autonomous synthesis + 64-bit CDCL SAT proof!)
@@ -2331,12 +2418,13 @@ mod tests {
         assert!(r_syn.contains("SAT PROVED"));
         assert!(r_syn.contains(r#""isError":false"#));
 
-        // 6. Call noema_inspect & noema_verify & noema_compile_target
+        // 6. Call noema_inspect, noema_verify, noema_compile_target (arm64, ptx-tc-v2, wasm), noema_eval_nma
         let r_ins = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"noema_inspect","arguments":{"preset":"masked_blend"}}}"#,
         )
         .unwrap();
         assert!(r_ins.contains("NOEMA Binary Graph Inspection"));
+        assert!(r_ins.contains("Wasm="));
 
         let r_ver = handle_jsonrpc_line(
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"noema_verify","arguments":{"preset":"avg_u64"}}}"#,
@@ -2356,8 +2444,23 @@ mod tests {
         .unwrap();
         assert!(r_tc.contains("Tensor Core V2"));
 
+        let r_wasm = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"noema_compile_target","arguments":{"target":"wasm","preset":"masked_blend","symbol":"blend"}}}"#,
+        )
+        .unwrap();
+        assert!(r_wasm.contains("WebAssembly 1.0 binary"));
+        assert!(r_wasm.contains("0061736d01000000")); // \0asm v1 magic!
+        assert!(r_wasm.contains(r#""isError":false"#));
+
+        let r_eval = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"noema_eval_nma","arguments":{"preset":"masked_blend","args":[65280,255,3855]}}}"#,
+        )
+        .unwrap();
+        assert!(r_eval.contains("61455")); // 0xF00F == (0xFF00 & ~0x0F0F) | (0x00FF & 0x0F0F)!
+        assert!(r_eval.contains(r#""isError":false"#));
+
         // 7. Unknown method returns JSON-RPC -32601 error
-        let r_err = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":9,"method":"nonexistent/method"}"#).unwrap();
+        let r_err = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":11,"method":"nonexistent/method"}"#).unwrap();
         assert!(r_err.contains("-32601"));
     }
 
@@ -2471,6 +2574,434 @@ mod tests {
                 .unwrap();
             let exp_fold = eval::eval_array_program(&clamp_prog, &data, -120, 120);
             assert_eq!(got_fold, exp_fold, "Vulkan SPIR-V ArrayFold mismatch on {}!", vk.device_name);
+        }
+    }
+
+    #[test]
+    fn test_gguf_v3_roundtrip_bpe_q4_q8_cpu_and_gpu_parity() {
+        use noema::gguf::{
+            CpuGgufRunner, GgmlType, GgufModel, GgufValue, GpuGgufRunner, f16_to_f32, f32_to_f16,
+            quantize_q4_0, quantize_q8_0, sample_top_p, write_gguf_v3,
+        };
+
+        // 1. Verify f16 <-> f32 exactness on key values
+        for &v in &[0.0f32, 1.0, -1.0, 0.5, -0.25, 3.5, 0.001953125] {
+            assert!((f16_to_f32(f32_to_f16(v)) - v).abs() < 1e-4);
+        }
+
+        // 2. Build a real spec-compliant GGUF v3 file with GQA (4 Q heads, 2 KV heads!),
+        //    Q4_0 attention/FFN weights + Q8_0 LM head + SentencePiece vocab/scores!
+        let (dim, hidden, n_layers, n_heads, n_kv_heads, vocab) = (64usize, 128usize, 2usize, 4usize, 2usize, 64usize);
+        let head_dim = dim / n_heads;
+        let kv_dim = n_kv_heads * head_dim;
+
+        let vocab_strs: Vec<GgufValue> = (0..vocab)
+            .map(|i| {
+                let s = match i {
+                    0 => "<unk>".to_string(),
+                    1 => "<s>".to_string(),
+                    2 => "</s>".to_string(),
+                    3 => "\u{2581}hello".to_string(),
+                    4 => "\u{2581}world".to_string(),
+                    5 => "\u{2581}".to_string(),
+                    6 => "h".to_string(),
+                    7 => "e".to_string(),
+                    8 => "l".to_string(),
+                    9 => "o".to_string(),
+                    10 => "w".to_string(),
+                    11 => "r".to_string(),
+                    12 => "d".to_string(),
+                    13 => "\u{2581}h".to_string(),
+                    14 => "\u{2581}he".to_string(),
+                    15 => "\u{2581}hel".to_string(),
+                    16 => "\u{2581}hell".to_string(),
+                    17 => "\u{2581}w".to_string(),
+                    18 => "\u{2581}wo".to_string(),
+                    19 => "\u{2581}wor".to_string(),
+                    20 => "\u{2581}worl".to_string(),
+                    _ => format!("t{i}"),
+                };
+                GgufValue::Str(s)
+            })
+            .collect();
+        let scores: Vec<GgufValue> = (0..vocab)
+            .map(|i| GgufValue::F32(if (3..=4).contains(&i) { 20.0 } else if (13..=20).contains(&i) { 10.0 } else { -(i as f32) }))
+            .collect();
+
+        let metadata = vec![
+            ("general.architecture".into(), GgufValue::Str("llama".into())),
+            ("llama.embedding_length".into(), GgufValue::U32(dim as u32)),
+            ("llama.feed_forward_length".into(), GgufValue::U32(hidden as u32)),
+            ("llama.block_count".into(), GgufValue::U32(n_layers as u32)),
+            ("llama.attention.head_count".into(), GgufValue::U32(n_heads as u32)),
+            ("llama.attention.head_count_kv".into(), GgufValue::U32(n_kv_heads as u32)),
+            ("llama.context_length".into(), GgufValue::U32(64)),
+            ("llama.attention.layer_norm_rms_epsilon".into(), GgufValue::F32(1e-5)),
+            ("llama.rope.freq_base".into(), GgufValue::F32(10_000.0)),
+            ("tokenizer.ggml.model".into(), GgufValue::Str("llama".into())),
+            ("tokenizer.ggml.bos_token_id".into(), GgufValue::U32(1)),
+            ("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(2)),
+            ("tokenizer.ggml.tokens".into(), GgufValue::Array(vocab_strs)),
+            ("tokenizer.ggml.scores".into(), GgufValue::Array(scores)),
+        ];
+
+        let mut rng = Rng64(0x660F_2026_0600_1234);
+        let mut make_f32 = |n: usize, scale: f32| -> Vec<f32> {
+            (0..n)
+                .map(|_| (((rng.next_u64() % 2001) as f32) - 1000.0) * 0.001 * scale)
+                .collect()
+        };
+        let to_f32_bytes = |v: &[f32]| -> Vec<u8> {
+            let mut b = Vec::with_capacity(v.len() * 4);
+            for &x in v {
+                b.extend_from_slice(&x.to_le_bytes());
+            }
+            b
+        };
+
+        let mut tensors: Vec<(String, Vec<u64>, GgmlType, Vec<u8>)> = Vec::new();
+        let emb = make_f32(vocab * dim, 0.5);
+        tensors.push(("token_embd.weight".into(), vec![dim as u64, vocab as u64], GgmlType::F32, to_f32_bytes(&emb)));
+        for l in 0..n_layers {
+            tensors.push((format!("blk.{l}.attn_norm.weight"), vec![dim as u64], GgmlType::F32, to_f32_bytes(&vec![1.0f32; dim])));
+            tensors.push((format!("blk.{l}.ffn_norm.weight"), vec![dim as u64], GgmlType::F32, to_f32_bytes(&vec![1.0f32; dim])));
+            tensors.push((format!("blk.{l}.attn_q.weight"), vec![dim as u64, dim as u64], GgmlType::Q4_0, quantize_q4_0(&make_f32(dim * dim, 0.25))));
+            tensors.push((format!("blk.{l}.attn_k.weight"), vec![dim as u64, kv_dim as u64], GgmlType::Q4_0, quantize_q4_0(&make_f32(kv_dim * dim, 0.25))));
+            tensors.push((format!("blk.{l}.attn_v.weight"), vec![dim as u64, kv_dim as u64], GgmlType::Q4_0, quantize_q4_0(&make_f32(kv_dim * dim, 0.25))));
+            tensors.push((format!("blk.{l}.attn_output.weight"), vec![dim as u64, dim as u64], GgmlType::Q8_0, quantize_q8_0(&make_f32(dim * dim, 0.25))));
+            tensors.push((format!("blk.{l}.ffn_gate.weight"), vec![dim as u64, hidden as u64], GgmlType::Q4_0, quantize_q4_0(&make_f32(hidden * dim, 0.2))));
+            tensors.push((format!("blk.{l}.ffn_up.weight"), vec![dim as u64, hidden as u64], GgmlType::Q4_0, quantize_q4_0(&make_f32(hidden * dim, 0.2))));
+            tensors.push((format!("blk.{l}.ffn_down.weight"), vec![hidden as u64, dim as u64], GgmlType::Q8_0, quantize_q8_0(&make_f32(dim * hidden, 0.2))));
+        }
+        tensors.push(("output_norm.weight".into(), vec![dim as u64], GgmlType::F32, to_f32_bytes(&vec![1.0f32; dim])));
+        tensors.push(("output.weight".into(), vec![dim as u64, vocab as u64], GgmlType::Q8_0, quantize_q8_0(&make_f32(vocab * dim, 0.25))));
+
+        let tmp_gguf = std::env::temp_dir().join("noema_test_gqa_q4_q8.gguf");
+        write_gguf_v3(&tmp_gguf, &metadata, &tensors).unwrap();
+
+        let model = GgufModel::load(&tmp_gguf, 64).unwrap();
+        assert_eq!(model.cfg.n_heads, 4);
+        assert_eq!(model.cfg.n_kv_heads, 2); // GQA verified!
+        assert_eq!(model.layers[0].wq.ty, GgmlType::Q4_0);
+        assert_eq!(model.layers[0].wo.ty, GgmlType::Q8_0);
+
+        // Verify SentencePiece tokenizer round-trip!
+        let enc = model.tokenizer.encode("hello world", true);
+        assert_eq!(enc, vec![1, 3, 4]);
+        assert_eq!(model.tokenizer.decode_token(3), " hello");
+
+        // Run 8-step CPU GQA decode
+        let mut cpu = CpuGgufRunner::new(&model);
+        let mut cpu_logits_seq = Vec::new();
+        let mut tok = 1usize;
+        for pos in 0..8 {
+            let l = cpu.forward_token(tok, pos);
+            tok = sample_top_p(&l, 0.0, 1.0, &mut rng);
+            cpu_logits_seq.push((tok, l));
+        }
+
+        // If NVIDIA GPU is present, verify LIVE RTX Q4_0 + Q8_0 + GQA PTX parity against CPU!
+        if let Ok(rt) = CudaRuntime::try_init() {
+            let gpu = GpuGgufRunner::new(&rt, &model).unwrap();
+            let mut gtok = 1usize;
+            for (pos, (exp_tok, exp_logits)) in cpu_logits_seq.iter().enumerate() {
+                let gl = gpu.forward_token(gtok, pos).unwrap();
+                let mut max_d = 0.0f32;
+                for (&a, &b) in exp_logits.iter().zip(gl.iter()) {
+                    max_d = max_d.max((a - b).abs());
+                }
+                assert!(max_d < 5e-3, "GGUF Q4_0/Q8_0 GPU logit drift at pos={pos}: {max_d}");
+                gtok = sample_top_p(&gl, 0.0, 1.0, &mut rng);
+                assert_eq!(gtok, *exp_tok, "GGUF Q4_0/Q8_0 GPU argmax token mismatch at pos={pos}");
+            }
+        }
+        let _ = fs::remove_file(&tmp_gguf);
+    }
+
+    #[test]
+    fn test_tensorcore_nma_epilogue_fusion_and_autotuner_if_available() {
+        use noema::autotune::{build_fused_epilogue_graph, run_gpu_autotuner};
+        use noema::gpu_ptx::compile_gemm_i8_fused_epilogue_ptx;
+
+        // 1. Always verify PTX emission for arbitrary .nma f32 epilogue fused into TC-V2!
+        let ep_g = build_fused_epilogue_graph();
+        let ptx = compile_gemm_i8_fused_epilogue_ptx(&ep_g, "sm_89").unwrap();
+        assert!(ptx.contains(".visible .entry noema_gpu_gemm_i8_tc_epilogue"));
+        assert!(ptx.contains("cp.async.cg.shared.global"));
+        assert!(ptx.contains("mma.sync.aligned.m16n8k32"));
+        assert!(ptx.contains("fma.rn.f32"));
+
+        // 2. If NVIDIA Tensor Core GPU (sm_80+) is present, verify LIVE numerical parity
+        //    on non-aligned M=137, N=77, K=192 + run autonomous GPU Auto-Tuner!
+        let Ok(rt) = CudaRuntime::try_init() else {
+            return;
+        };
+        if rt.info.sm_major < 8 {
+            return;
+        }
+        let sm = rt.info.sm_target();
+        let k_ep = rt
+            .load_ptx(&compile_gemm_i8_fused_epilogue_ptx(&ep_g, &sm).unwrap(), "noema_gpu_gemm_i8_tc_epilogue")
+            .unwrap();
+        let (m, n, k) = (137usize, 77usize, 192usize);
+        let w: Vec<i8> = (0..m * k).map(|i| ((i * 7 + 3) % 29) as i8 - 14).collect();
+        let x: Vec<i8> = (0..n * k).map(|i| ((i * 11 + 5) % 29) as i8 - 14).collect();
+        let bias: Vec<f32> = (0..m).map(|r| (r as f32) * 0.01 - 0.5).collect();
+        let (scale, p0, p1) = (0.002f32, 1.5f32, 0.75f32);
+
+        let mut exp = vec![0.0f32; m * n];
+        for r in 0..m {
+            for c in 0..n {
+                let mut acc = 0i32;
+                for j in 0..k {
+                    acc += (w[r * k + j] as i32) * (x[c * k + j] as i32);
+                }
+                let base_v = (acc as f32) * scale + bias[r];
+                exp[r * n + c] = base_v.mul_add(p0, p1).max(0.0).min(6.0);
+            }
+        }
+
+        let d_w = rt.alloc_bytes(w.len()).unwrap();
+        let d_x = rt.alloc_bytes(x.len()).unwrap();
+        let d_b = rt.alloc_bytes(bias.len() * 4).unwrap();
+        let d_o = rt.alloc_bytes(m * n * 4).unwrap();
+        rt.copy_htod(&d_w, &w).unwrap();
+        rt.copy_htod(&d_x, &x).unwrap();
+        rt.copy_htod(&d_b, &bias).unwrap();
+
+        let (mut pw, mut px, mut pb, mut po, mut pm, mut pn, mut pk4, mut psc, mut pp0, mut pp1) =
+            (d_w.ptr, d_x.ptr, d_b.ptr, d_o.ptr, m as u32, n as u32, (k / 4) as u32, scale, p0, p1);
+        let grid = (((m + 127) / 128) * ((n + 63) / 64)) as u32;
+        let mut args: [*mut std::ffi::c_void; 10] = [
+            &mut pw as *mut _ as *mut _,
+            &mut px as *mut _ as *mut _,
+            &mut pb as *mut _ as *mut _,
+            &mut po as *mut _ as *mut _,
+            &mut pm as *mut _ as *mut _,
+            &mut pn as *mut _ as *mut _,
+            &mut pk4 as *mut _ as *mut _,
+            &mut psc as *mut _ as *mut _,
+            &mut pp0 as *mut _ as *mut _,
+            &mut pp1 as *mut _ as *mut _,
+        ];
+        k_ep.launch(grid, 256, std::ptr::null_mut(), &mut args).unwrap();
+        rt.sync().unwrap();
+        let mut got = vec![0.0f32; m * n];
+        rt.copy_dtoh(&mut got, &d_o).unwrap();
+        for i in 0..got.len() {
+            assert!((got[i] - exp[i]).abs() < 1e-4, "TC Epilogue mismatch at {i}: got={} exp={}", got[i], exp[i]);
+        }
+
+        let plan = run_gpu_autotuner(None).unwrap();
+        assert_eq!(plan.len(), 3);
+        assert!(plan[2].winner_tops > 50.0, "expected >50 TOPS on RTX Tensor Cores, got {:.1}", plan[2].winner_tops);
+    }
+
+    #[test]
+    fn test_wasm_binary_codegen_and_stack_vm_parity() {
+        use noema::wasm::{WASM_MAGIC, WASM_VERSION_1, WasmVal, compile_program_wasm, exec_wasm_module};
+
+        let mut mem = vec![0u8; 65_536];
+
+        // 1. Scalar kernels: masked_blend, avg_u64, is_pow2, AND MulHiU + UDiv + Bswap torture test!
+        let mut g_mix = Graph::new(3);
+        let a = g_mix.arg(0);
+        let b = g_mix.arg(1);
+        let c = g_mix.arg(2);
+        let k13 = g_mix.c(13);
+        let mh = g_mix.add(Op::MulHiU(a, b));
+        let bs = g_mix.add(Op::Bswap(mh));
+        let q = g_mix.add(Op::UDiv(c, k13));
+        let r = g_mix.add(Op::URem(c, k13));
+        let s = g_mix.add(Op::Add(bs, q));
+        let out = g_mix.add(Op::Xor(s, r));
+        g_mix.set_output(out);
+
+        let p_mix = Program::scalar(g_mix.clone());
+        let w_mix = compile_program_wasm(&p_mix, "mix").unwrap();
+        assert_eq!(&w_mix[0..4], &WASM_MAGIC);
+        assert_eq!(&w_mix[4..8], &WASM_VERSION_1);
+        let mut rng = Rng64(0x5741_534D_2026_0600);
+        for _ in 0..100 {
+            let x = rng.next_i64();
+            let y = rng.next_i64();
+            let z = rng.next_i64();
+            let got = exec_wasm_module(&w_mix, &[WasmVal::I64(x), WasmVal::I64(y), WasmVal::I64(z)], &mut mem)
+                .unwrap()
+                .unwrap()
+                .as_i64();
+            assert_eq!(got, eval_scalar(&g_mix, &[x, y, z]));
+        }
+        // Divide-by-zero safety test in Wasm!
+        let mut g_div0 = Graph::new(2);
+        let da = g_div0.arg(0);
+        let db = g_div0.arg(1);
+        let dq = g_div0.add(Op::UDiv(da, db));
+        g_div0.set_output(dq);
+        let w_div0 = compile_program_wasm(&Program::scalar(g_div0), "div0").unwrap();
+        assert_eq!(
+            exec_wasm_module(&w_div0, &[WasmVal::I64(42), WasmVal::I64(0)], &mut mem).unwrap().unwrap().as_i64(),
+            0
+        );
+
+        // 2. InPlaceTuple (4-element sorting network in Wasm linear memory!)
+        let sort4 = synthesize_sort_network(4, 5, 0x2026_0600);
+        let p_sort = Program::in_place_tuple(4, sort4.graph);
+        let w_sort = compile_program_wasm(&p_sort, "sort4").unwrap();
+        let vals = [99i64, -50, 7, 12];
+        for (i, &v) in vals.iter().enumerate() {
+            mem[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        exec_wasm_module(&w_sort, &[WasmVal::I32(0)], &mut mem).unwrap();
+        let mut sorted = [0i64; 4];
+        for i in 0..4 {
+            sorted[i] = i64::from_le_bytes(mem[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        assert_eq!(sorted, [-50, 7, 12, 99]);
+
+        // 3. ArrayFold (superoptimized clamp_affine over 64 i64s in linear memory!)
+        let fold_prog = Program::array_fold(
+            0,
+            CombineOp::Add,
+            LoopSchedule::default(),
+            superoptimize(&build_naive_clamp_affine().graph, CostModel::default()).0,
+        );
+        let w_fold = compile_program_wasm(&fold_prog, "fold").unwrap();
+        let data: Vec<i64> = (0..64i64).map(|i| i * 19 - 500).collect();
+        for (i, &v) in data.iter().enumerate() {
+            mem[256 + i * 8..256 + i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let got_fold = exec_wasm_module(
+            &w_fold,
+            &[WasmVal::I32(256), WasmVal::I32(data.len() as i32), WasmVal::I64(-100), WasmVal::I64(100)],
+            &mut mem,
+        )
+        .unwrap()
+        .unwrap()
+        .as_i64();
+        assert_eq!(got_fold, eval::eval_array_program(&fold_prog, &data, -100, 100));
+
+        // 4. DotI8 (137 signed int8 elements!)
+        let dot_prog = Program::dot_i8(LoopSchedule::default());
+        let w_dot = compile_program_wasm(&dot_prog, "dot_i8").unwrap();
+        let va: Vec<i8> = (0..137).map(|i| ((i * 7 + 3) % 251) as i8 - 125).collect();
+        let vb: Vec<i8> = (0..137).map(|i| ((i * 11 + 5) % 251) as i8 - 125).collect();
+        for (i, &x) in va.iter().enumerate() { mem[1024 + i] = x as u8; }
+        for (i, &y) in vb.iter().enumerate() { mem[2048 + i] = y as u8; }
+        let exp_dot: i64 = va.iter().zip(vb.iter()).map(|(&x, &y)| (x as i64) * (y as i64)).sum();
+        let got_dot = exec_wasm_module(
+            &w_dot,
+            &[WasmVal::I32(1024), WasmVal::I32(2048), WasmVal::I32(137)],
+            &mut mem,
+        )
+        .unwrap()
+        .unwrap()
+        .as_i64();
+        assert_eq!(got_dot, exp_dot);
+
+        // 5. ArrayMapF32 (FMA + FSqrt + FDiv + FAbs + FMax!)
+        let mut gf = Graph::new(2);
+        let fx = gf.arg(0);
+        let fp = gf.arg(1);
+        let c05 = gf.fc(0.5);
+        let ceps = gf.fc(1e-4);
+        let cz = gf.fc(0.0);
+        let xp = gf.add(Op::FMul(fx, fp));
+        let num = gf.add(Op::FAdd(xp, c05));
+        let xx = gf.add(Op::FMul(fx, fx));
+        let xxe = gf.add(Op::FAdd(xx, ceps));
+        let den = gf.add(Op::FSqrt(xxe));
+        let q = gf.add(Op::FDiv(num, den));
+        let aq = gf.add(Op::FAbs(q));
+        let fout = gf.add(Op::FMax(aq, cz));
+        gf.set_output(fout);
+        let f32_prog = Program::array_map_f32(LoopSchedule::default(), gf.fuse_f32_fma());
+        let w_f32 = compile_program_wasm(&f32_prog, "map_f32").unwrap();
+        let inp: Vec<f32> = (0..37).map(|i| (i as f32 - 18.0) * 0.31).collect();
+        for (i, &v) in inp.iter().enumerate() {
+            mem[4096 + i * 4..4096 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        exec_wasm_module(
+            &w_f32,
+            &[WasmVal::I32(4096), WasmVal::I32(8192), WasmVal::I32(inp.len() as i32), WasmVal::F32(1.75), WasmVal::F32(0.0)],
+            &mut mem,
+        )
+        .unwrap();
+        let mut exp_f32 = vec![0.0f32; inp.len()];
+        eval_map_f32(&f32_prog, &inp, &mut exp_f32, 1.75);
+        for i in 0..inp.len() {
+            let got_v = f32::from_le_bytes(mem[8192 + i * 4..8192 + i * 4 + 4].try_into().unwrap());
+            assert!((got_v - exp_f32[i]).abs() <= 1e-5, "Wasm f32 mismatch at {i}: got={got_v} exp={}", exp_f32[i]);
+        }
+    }
+
+    #[test]
+    fn test_fused_pipeline_deforestation_and_sat_overflow_proof() {
+        use noema::pipeline::{build_showcase_f32_pipeline, build_showcase_i64_pipeline};
+        use noema::sat::{OverflowProof, prove_no_signed_overflow};
+
+        // 1. 3-Stage Integer Pipeline: Map(x*5+7) -> Filter(y > p0) -> Map(clamp(y, p0, p1)) -> Fold(Add)
+        let pipe = build_showcase_i64_pipeline();
+        let sched = LoopSchedule {
+            unroll: 4,
+            accumulators: 4,
+            use_bmi: true,
+            use_lea: true,
+            prefetch_dist: 256,
+            vectorize_avx2: true,
+        };
+        let safe_bounds = [
+            (-1_000_000_000i64, 1_000_000_000i64),
+            (-100_000, 100_000),
+            (-100_000, 100_000),
+        ];
+        let fused = pipe.fuse_and_verify(&safe_bounds, sched);
+        assert_eq!(fused.fusion_proof, EquivalenceProof::ProvedAllInputs);
+        assert_eq!(fused.overflow_proof, OverflowProof::ProvedNoOverflow);
+        assert_eq!(fused.memory_proof, MemorySafetyProof::ProvedZeroOob);
+        assert_eq!(fused.stages_eliminated, 3);
+
+        // Verify bit-exact parity against unfused 3-buffer execution across edge & random data!
+        let mut rng = Rng64(0x919E_114E_2026_0600);
+        let data: Vec<i64> = (0..2048).map(|_| rng.next_i64() % 50_000).collect();
+        let (exp_sum, allocs) = pipe.eval_unfused(&data, -5000, 15_000);
+        assert_eq!(allocs, 4); // 1 input copy + 3 intermediate Vec<i64> allocations
+        let got_sum = eval::eval_array_program(&fused.optimized_program, &data, -5000, 15_000);
+        assert_eq!(got_sum, exp_sum);
+
+        #[cfg(target_arch = "x86_64")]
+        if CpuCaps::detect().avx2 {
+            let jit = compile_program(&fused.optimized_program, false).unwrap();
+            let jit_sum = jit.as_array_fn()(data.as_ptr(), data.len(), -5000, 15_000);
+            assert_eq!(jit_sum, exp_sum);
+        }
+
+        // 2. SOUNDNESS & COMPLETENESS CHECK of 64-bit CDCL SAT Overflow Prover:
+        //    Expand domain to include i64::MAX / 2 -> x * 5 MUST overflow, and SAT MUST find a real counterexample!
+        let unsafe_bounds = [(0i64, i64::MAX / 2), (-100, 100), (-100, 100)];
+        match prove_no_signed_overflow(&fused.optimized_program.graph, &unsafe_bounds, 50_000) {
+            OverflowProof::Counterexample(cex) => {
+                let x = cex[0];
+                assert!((0..=i64::MAX / 2).contains(&x), "counterexample x={x} out of domain!");
+                let mul_ov = x.checked_mul(5).is_none();
+                let add_ov = x.checked_mul(5).and_then(|v| v.checked_add(7)).is_none();
+                assert!(mul_ov || add_ov, "SAT counterexample x={x} did not actually overflow x*5+7!");
+            }
+            other => panic!("expected OverflowProof::Counterexample for unsafe bounds, got {other:?}"),
+        }
+
+        // 3. 3-Stage Float32 Tensor Pipeline deforestation + automatic FFma fusion!
+        let f32_pipe = build_showcase_f32_pipeline();
+        let f32_prog = f32_pipe.fuse(sched);
+        let fma_cnt = f32_prog.graph.nodes.iter().filter(|op| matches!(op, Op::FFma(_, _, _))).count();
+        assert_eq!(fma_cnt, 2, "expected 2 fused FFma ops across stages 1 & 3, got {fma_cnt}");
+        let fin: Vec<f32> = (0..257).map(|i| (i as f32 - 128.0) * 0.17).collect();
+        let (f_ref, f_allocs) = f32_pipe.eval_unfused(&fin, 1.75);
+        assert_eq!(f_allocs, 4);
+        let mut f_got = vec![0.0f32; fin.len()];
+        eval_map_f32(&f32_prog, &fin, &mut f_got, 1.75);
+        for i in 0..fin.len() {
+            assert!((f_ref[i] - f_got[i]).abs() <= 1e-5, "F32 pipeline mismatch at {i}");
         }
     }
 }

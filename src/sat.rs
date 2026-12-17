@@ -959,3 +959,261 @@ pub fn prove_graphs_equivalent(a: &Graph, b: &Graph, max_conflicts: usize) -> Eq
         SatResult::Unknown => EquivalenceProof::Inconclusive,
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverflowProof {
+    /// Mathematically proved via 64-bit CDCL SAT (UNSAT): ZERO signed 64-bit overflows
+    /// can ever occur in any arithmetic node across EVERY input within `arg_bounds`!
+    ProvedNoOverflow,
+    /// Disproved with a concrete input vector inside `arg_bounds` that triggers signed i64 overflow!
+    Counterexample(Vec<i64>),
+    /// Formula contained unsupported non-linear ops or exceeded SAT conflict budget.
+    Inconclusive,
+}
+
+impl std::fmt::Display for OverflowProof {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OverflowProof::ProvedNoOverflow => write!(f, "SAT PROVED (0 signed overflows in domain)"),
+            OverflowProof::Counterexample(cex) => write!(f, "OVERFLOW COUNTEREXAMPLE {cex:?}"),
+            OverflowProof::Inconclusive => write!(f, "INCONCLUSIVE"),
+        }
+    }
+}
+
+/// Formally prove via 64-bit bit-blasted CDCL SAT whether ANY intermediate `Add`, `Sub`, `Neg`,
+/// `Abs`, or constant `Mul` node in `g` can ever overflow signed 64-bit `i64` for inputs satisfying
+/// `arg_bounds[i] = (lo_i, hi_i)` (inclusive).
+pub fn prove_no_signed_overflow(
+    g: &Graph,
+    arg_bounds: &[(i64, i64)],
+    max_conflicts: usize,
+) -> OverflowProof {
+    let g = g.compact();
+    let mut bvb = BvBuilder::new();
+    let arg_bvs: Vec<Bv64> = (0..g.arity).map(|_| bvb.new_bv()).collect();
+
+    // Constrain each argument to [lo, hi] (signed 64-bit inclusive).
+    for (i, bv) in arg_bvs.iter().enumerate() {
+        if let Some(&(lo, hi)) = arg_bounds.get(i) {
+            if lo > hi {
+                return OverflowProof::ProvedNoOverflow;
+            }
+            let lo_bv = bvb.const_bv(lo as u64);
+            let hi_bv = bvb.const_bv(hi as u64);
+            let lt_lo = bvb.bv_lt_s_bit(bv, &lo_bv);
+            let gt_hi = bvb.bv_lt_s_bit(&hi_bv, bv);
+            bvb.solver.add_clause(vec![neg(lt_lo)]);
+            bvb.solver.add_clause(vec![neg(gt_hi)]);
+        }
+    }
+
+    let min_i64_bv = bvb.const_bv(i64::MIN as u64);
+    let mut vals: Vec<Bv64> = Vec::with_capacity(g.nodes.len());
+    let mut const_vals: Vec<Option<i64>> = Vec::with_capacity(g.nodes.len());
+    let mut ov_lits: Vec<Lit> = Vec::new();
+
+    for op in &g.nodes {
+        let (bv, cval) = match op {
+            Op::Arg(i) => (arg_bvs[*i as usize], None),
+            Op::Const(v) => (bvb.const_bv(*v as u64), Some(*v)),
+            Op::Neg(a) => {
+                let va = vals[*a as usize];
+                let ov = bvb.bv_eq_bit(&va, &min_i64_bv);
+                ov_lits.push(ov);
+                (bvb.bv_neg(&va), const_vals[*a as usize].map(|v| v.wrapping_neg()))
+            }
+            Op::Not(a) => (bvb.bv_not(&vals[*a as usize]), const_vals[*a as usize].map(|v| !v)),
+            Op::Abs(a) => {
+                let va = vals[*a as usize];
+                let ov = bvb.bv_eq_bit(&va, &min_i64_bv);
+                ov_lits.push(ov);
+                let na = bvb.bv_neg(&va);
+                (bvb.bv_mux(va[63], &na, &va), const_vals[*a as usize].map(|v| v.wrapping_abs()))
+            }
+            Op::PopCnt(a) => (bvb.bv_popcnt(&vals[*a as usize]), None),
+            Op::Clz(a) => (bvb.bv_clz(&vals[*a as usize]), None),
+            Op::Ctz(a) => (bvb.bv_ctz(&vals[*a as usize]), None),
+            Op::Bswap(a) => (bvb.bv_bswap(&vals[*a as usize]), None),
+            Op::Blsr(a) => {
+                let va = vals[*a as usize];
+                let one = bvb.const_bv(1);
+                let s = bvb.bv_sub(&va, &one);
+                (bvb.bv_and(&va, &s), None)
+            }
+            Op::Blsi(a) => {
+                let va = vals[*a as usize];
+                let na = bvb.bv_neg(&va);
+                (bvb.bv_and(&va, &na), None)
+            }
+            Op::Blsmsk(a) => {
+                let va = vals[*a as usize];
+                let one = bvb.const_bv(1);
+                let s = bvb.bv_sub(&va, &one);
+                (bvb.bv_xor(&va, &s), None)
+            }
+            Op::Add(a, b) => {
+                let va = vals[*a as usize];
+                let vb = vals[*b as usize];
+                let sum = bvb.bv_add(&va, &vb);
+                let same_sign = neg(bvb.gate_xor(va[63], vb[63]));
+                let diff_out = bvb.gate_xor(va[63], sum[63]);
+                let ov = bvb.gate_and(same_sign, diff_out);
+                ov_lits.push(ov);
+                (sum, None)
+            }
+            Op::Sub(a, b) => {
+                let va = vals[*a as usize];
+                let vb = vals[*b as usize];
+                let diff = bvb.bv_sub(&va, &vb);
+                let diff_sign = bvb.gate_xor(va[63], vb[63]);
+                let diff_out = bvb.gate_xor(va[63], diff[63]);
+                let ov = bvb.gate_and(diff_sign, diff_out);
+                ov_lits.push(ov);
+                (diff, None)
+            }
+            Op::Mul(a, b) => {
+                let (vx, c) = if let Some(cb) = const_vals[*b as usize] {
+                    (vals[*a as usize], cb)
+                } else if let Some(ca) = const_vals[*a as usize] {
+                    (vals[*b as usize], ca)
+                } else {
+                    return OverflowProof::Inconclusive;
+                };
+                // Exact signed 64-bit multiplication overflow predicate for `vx * c`!
+                if c == -1 {
+                    let ov = bvb.bv_eq_bit(&vx, &min_i64_bv);
+                    ov_lits.push(ov);
+                } else if c > 1 {
+                    let lo_ok = bvb.const_bv((i64::MIN / c) as u64);
+                    let hi_ok = bvb.const_bv((i64::MAX / c) as u64);
+                    let too_lo = bvb.bv_lt_s_bit(&vx, &lo_ok);
+                    let too_hi = bvb.bv_lt_s_bit(&hi_ok, &vx);
+                    let ov = bvb.gate_or(too_lo, too_hi);
+                    ov_lits.push(ov);
+                } else if c < -1 {
+                    let lo_ok = bvb.const_bv((i64::MAX / c) as u64);
+                    let hi_ok = bvb.const_bv((i64::MIN / c) as u64);
+                    let too_lo = bvb.bv_lt_s_bit(&vx, &lo_ok);
+                    let too_hi = bvb.bv_lt_s_bit(&hi_ok, &vx);
+                    let ov = bvb.gate_or(too_lo, too_hi);
+                    ov_lits.push(ov);
+                }
+                let prod = if c >= 0 {
+                    if (c as u64).count_ones() <= 10 {
+                        bvb.bv_mul_const(&vx, c as u64)
+                    } else {
+                        return OverflowProof::Inconclusive;
+                    }
+                } else {
+                    let mag = c.wrapping_neg() as u64;
+                    if mag.count_ones() <= 10 {
+                        let p = bvb.bv_mul_const(&vx, mag);
+                        bvb.bv_neg(&p)
+                    } else {
+                        return OverflowProof::Inconclusive;
+                    }
+                };
+                (prod, None)
+            }
+            Op::And(a, b) => (bvb.bv_and(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::Or(a, b) => (bvb.bv_or(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::Xor(a, b) => (bvb.bv_xor(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::AndNot(a, b) => {
+                let na = bvb.bv_not(&vals[*a as usize]);
+                (bvb.bv_and(&na, &vals[*b as usize]), None)
+            }
+            Op::Shl(a, b) => (bvb.bv_shl(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::ShrU(a, b) => (bvb.bv_shr_u(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::ShrS(a, b) => (bvb.bv_shr_s(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::Rol(a, b) => (bvb.bv_rol(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::Ror(a, b) => (bvb.bv_ror(&vals[*a as usize], &vals[*b as usize]), None),
+            Op::Eq(a, b) => {
+                let bit = bvb.bv_eq_bit(&vals[*a as usize], &vals[*b as usize]);
+                (bvb.bit_to_bv(bit), None)
+            }
+            Op::Ne(a, b) => {
+                let bit = neg(bvb.bv_eq_bit(&vals[*a as usize], &vals[*b as usize]));
+                (bvb.bit_to_bv(bit), None)
+            }
+            Op::LtS(a, b) => {
+                let bit = bvb.bv_lt_s_bit(&vals[*a as usize], &vals[*b as usize]);
+                (bvb.bit_to_bv(bit), None)
+            }
+            Op::LeS(a, b) => {
+                let bit = neg(bvb.bv_lt_s_bit(&vals[*b as usize], &vals[*a as usize]));
+                (bvb.bit_to_bv(bit), None)
+            }
+            Op::LtU(a, b) => {
+                let bit = bvb.bv_lt_u_bit(&vals[*a as usize], &vals[*b as usize]);
+                (bvb.bit_to_bv(bit), None)
+            }
+            Op::LeU(a, b) => {
+                let bit = neg(bvb.bv_lt_u_bit(&vals[*b as usize], &vals[*a as usize]));
+                (bvb.bit_to_bv(bit), None)
+            }
+            Op::MinS(a, b) => {
+                let va = vals[*a as usize];
+                let vb = vals[*b as usize];
+                let lt = bvb.bv_lt_s_bit(&va, &vb);
+                (bvb.bv_mux(lt, &va, &vb), None)
+            }
+            Op::MaxS(a, b) => {
+                let va = vals[*a as usize];
+                let vb = vals[*b as usize];
+                let lt = bvb.bv_lt_s_bit(&va, &vb);
+                (bvb.bv_mux(lt, &vb, &va), None)
+            }
+            Op::MinU(a, b) => {
+                let va = vals[*a as usize];
+                let vb = vals[*b as usize];
+                let lt = bvb.bv_lt_u_bit(&va, &vb);
+                (bvb.bv_mux(lt, &va, &vb), None)
+            }
+            Op::MaxU(a, b) => {
+                let va = vals[*a as usize];
+                let vb = vals[*b as usize];
+                let lt = bvb.bv_lt_u_bit(&va, &vb);
+                (bvb.bv_mux(lt, &vb, &va), None)
+            }
+            Op::Select(c, a, b) => {
+                let cond = bvb.bv_is_nonzero(&vals[*c as usize]);
+                (bvb.bv_mux(cond, &vals[*a as usize], &vals[*b as usize]), None)
+            }
+            _ => return OverflowProof::Inconclusive,
+        };
+        vals.push(bv);
+        const_vals.push(cval);
+    }
+
+    if ov_lits.is_empty() {
+        return OverflowProof::ProvedNoOverflow;
+    }
+
+    let mut any_ov = bvb.lit_false;
+    for l in ov_lits {
+        any_ov = bvb.gate_or(any_ov, l);
+    }
+    bvb.solver.add_clause(vec![any_ov]);
+
+    match bvb.solver.solve(max_conflicts) {
+        SatResult::Unsat => OverflowProof::ProvedNoOverflow,
+        SatResult::Sat(model) => {
+            let mut cex = Vec::with_capacity(arg_bvs.len());
+            for bv in &arg_bvs {
+                let mut val = 0u64;
+                for i in 0..64 {
+                    let l = bv[i];
+                    let v_val = model[var(l)];
+                    let bit = if (l & 1) == 0 { v_val } else { !v_val };
+                    if bit {
+                        val |= 1u64 << i;
+                    }
+                }
+                cex.push(val as i64);
+            }
+            OverflowProof::Counterexample(cex)
+        }
+        SatResult::Unknown => OverflowProof::Inconclusive,
+    }
+}
