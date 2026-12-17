@@ -9,6 +9,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
+use crate::ai_train::score_rlvr_candidate;
 use crate::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
 use crate::autotune::run_gpu_autotuner;
 use crate::codec::{decode_program, encode_program};
@@ -868,6 +869,19 @@ fn tool_autotune() -> Result<String, String> {
     }
 }
 
+fn tool_score_rlvr(args: &JsonValue) -> Result<String, String> {
+    let contract_text = args
+        .get("contract_text")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required 'contract_text' (.nmac contract)")?;
+    let candidate = args
+        .get("candidate_ir")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required 'candidate_ir' (NOEMA Token IR or <nma>...</nma>)")?;
+    let score = score_rlvr_candidate(contract_text, candidate, None);
+    Ok(score.to_json().to_json_string())
+}
+
 fn tool_definitions() -> JsonValue {
     let str_prop = |desc: &str| {
         JsonValue::obj(vec![
@@ -1076,6 +1090,36 @@ fn tool_definitions() -> JsonValue {
                 ]),
             ),
         ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_score_rlvr".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Score an AI-generated NOEMA Token IR (<nma>...</nma>) candidate against a .nmac Boundary Contract using 64-bit CDCL SAT equivalence, exact counterexample extraction, and bare-metal code-size rewards (RLVR / GRPO)."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("contract_text", str_prop("Boundary contract (.nmac syntax)")),
+                            ("candidate_ir", str_prop("Candidate NOEMA Token IR (e.g. '<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>')")),
+                        ]),
+                    ),
+                    (
+                        "required",
+                        JsonValue::Array(vec![
+                            JsonValue::Str("contract_text".into()),
+                            JsonValue::Str("candidate_ir".into()),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
     ])
 }
 
@@ -1163,6 +1207,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
                 "noema_eval_nma" => tool_eval_nma(&args),
                 "noema_gpu_synth" => tool_gpu_synth(&args),
                 "noema_autotune" => tool_autotune(),
+                "noema_score_rlvr" => tool_score_rlvr(&args),
                 other => return Some(jsonrpc_err(id, -32602, &format!("Unknown tool '{other}'"))),
             };
             let (text, is_err) = match outcome {

@@ -1,4 +1,4 @@
-# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.6)
+# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.7)
 
 This document formally specifies the **`.nma`** non-text binary program wire format, the **128-bit Merkle content addressing** scheme, the **`.nmap`** neural policy weight format, and the **`.nmac`** Boundary Contract DSL.
 
@@ -119,4 +119,12 @@ Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution 
   - Portable Web / Edge Runtime: **WebAssembly 1.0 (`.wasm`, `\0asm\x01\0\0\0`)** emitting spec-compliant Type/Function/Memory/Export/Code LEB128 sections for `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, and `ArrayMapF32`.
 - **GGUF v2/v3 Pretrained LLM Ingestion (`src/gguf.rs`):** Supports GGML tensor types `F32`, `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, SentencePiece & GPT-2 byte-level BPE vocabularies, Grouped-Query Attention (GQA), Llama & NeoX split-half RoPE, and `temperature`/`top-p` streaming (`noema chat`).
 - **Multi-Stage Pipeline Deforestation & SAT Overflow Prover (`src/pipeline.rs`, `src/sat.rs`):** Automatically fuses `MapI64* → FilterI64* → FoldI64` and `MapF32*` chains into single zero-allocation `.nma` kernels gated by 64-bit CDCL SAT equivalence proofs, 64-bit CDCL SAT bounded `NoSignedOverflow` proofs (`prove_no_signed_overflow`), and static `MemorySafetyContract` proofs.
+
+---
+
+## 7. `NoemaTokenIR` & RLVR / GRPO Formal Verification Protocol (v0.7)
+
+- **Bijective `NoemaTokenIR` (`<nma>...</nma>`):** Compact 0-indexed SSA serialization (`a<arity>; v0; ...; <op> <idx...>`) that round-trips losslessly to exact `.nma` 128-bit Merkle root hashes without syntax overhead or variable names.
+- **Persistent Batch RLVR Protocol (`noema score-batch`):** Accepts newline-delimited JSON objects or JSON arrays (`[{"contract":"...","candidate":"...","bounds":[[lo,hi]]}]`), evaluates all rollouts in parallel across host CPU cores via `std::thread::scope`, and emits structured JSON rewards combining parse validity (`+0.10`), continuous 64-vector fuzz accuracy (`+0.30`), 64-bit CDCL SAT proof (`+1.00`), SAT `NoSignedOverflow` domain safety (`+0.15`), native x86-64/ARM64/Wasm code-size efficiency (`+0.35`), and exact 64-bit failing counterexamples.
+- **9th MCP Tool (`noema_score_rlvr`):** Exposes the exact same SAT + counterexample + hardware reward scorer live to any MCP-connected LLM agent.
 

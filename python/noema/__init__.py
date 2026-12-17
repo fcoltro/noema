@@ -162,4 +162,6 @@ def compile_contract(
     return sym
 
 
-__all__ = ["compile_contract"]
+from .rlvr import NoemaRlvrScorer, generate_dataset
+
+__all__ = ["compile_contract", "NoemaRlvrScorer", "generate_dataset"]

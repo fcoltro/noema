@@ -4,6 +4,7 @@
 //! E-Graph Superoptimizer, DreamCoder Vocabulary Compressor, Self-Play RL Policy Trainer,
 //! and Heterogeneous Bare-Metal x86-64/AVX2 + NVIDIA PTX GPU Compiler.
 
+pub mod ai_train;
 pub mod aot;
 pub mod arm64;
 pub mod autotune;

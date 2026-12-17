@@ -1199,6 +1199,50 @@ fn main() {
             noema::pipeline::run_pipeline_cli();
             Ok(())
         }
+        Some("dataset-gen") => {
+            let mut out = "artifacts/noema_sft.jsonl".to_string();
+            let mut count = 2000usize;
+            let mut seed = 0x2026_0700_0001u64;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            out = v.clone();
+                        }
+                    }
+                    "-n" | "--count" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            count = v.parse().unwrap_or(2000);
+                        }
+                    }
+                    "--seed" => {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            seed = v.parse().unwrap_or(seed);
+                        }
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            noema::ai_train::generate_verified_dataset(Path::new(&out), count, seed).map(|st| {
+                println!("================================================================================");
+                println!("  NOEMA v0.7 — Verified LLM SFT + Multi-Turn SAT Dataset Generator");
+                println!("================================================================================");
+                println!("  Output File         : {out}");
+                println!("  Merkle-Unique Rows  : {} ({} single-turn SFT + {} multi-turn SAT-debug)", st.total_written, st.single_turn_sft, st.multi_turn_debug);
+                println!("  Formal Proof Split  : {} SAT-proved (all 2^64k) + {} E-Graph nonlinear-verified", st.sat_proved_count, st.nonlinear_verified_count);
+                println!("  Token Density       : Rust avg {:.1} chars -> NOEMA IR avg {:.1} chars ({:.2}x denser!)", st.avg_rust_chars, st.avg_noema_chars, st.avg_rust_chars / st.avg_noema_chars.max(1.0));
+                println!("  E-Graph Op Reduction: {:.1}% average op reduction over reference specs", st.avg_op_reduction_pct);
+                println!("  Elapsed             : {:.1} ms ({:.0} verified examples/sec)", st.elapsed_ms, (st.total_written as f64) / (st.elapsed_ms / 1000.0).max(1e-6));
+            })
+        }
+        Some("score-batch") => {
+            noema::ai_train::run_score_batch_stdio().map_err(|e| format!("score-batch I/O error: {e}"))
+        }
         Some("gpu-synth") => {
             run_gpu_synth_showcase();
             Ok(())
@@ -2398,7 +2442,7 @@ mod tests {
             Some(noema::mcp::JsonValue::Array(arr)) => arr,
             other => panic!("expected tools array, got {other:?}"),
         };
-        assert_eq!(tools.len(), 8);
+        assert_eq!(tools.len(), 9);
 
         // 4. Call noema_hw_info
         let r_hw = handle_jsonrpc_line(
@@ -2459,8 +2503,15 @@ mod tests {
         assert!(r_eval.contains("61455")); // 0xF00F == (0xFF00 & ~0x0F0F) | (0x00FF & 0x0F0F)!
         assert!(r_eval.contains(r#""isError":false"#));
 
+        let r_rlvr = handle_jsonrpc_line(
+            r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"noema_score_rlvr","arguments":{"contract_text":"contract mb\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat","candidate_ir":"<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>"}}}"#,
+        )
+        .unwrap();
+        assert!(r_rlvr.contains("SAT_PROVED"));
+        assert!(r_rlvr.contains(r#""isError":false"#));
+
         // 7. Unknown method returns JSON-RPC -32601 error
-        let r_err = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":11,"method":"nonexistent/method"}"#).unwrap();
+        let r_err = handle_jsonrpc_line(r#"{"jsonrpc":"2.0","id":12,"method":"nonexistent/method"}"#).unwrap();
         assert!(r_err.contains("-32601"));
     }
 
@@ -3003,5 +3054,68 @@ mod tests {
         for i in 0..fin.len() {
             assert!((f_ref[i] - f_got[i]).abs() <= 1e-5, "F32 pipeline mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn test_ai_token_ir_dataset_gen_and_rlvr_scorer() {
+        use noema::ai_train::{
+            generate_verified_dataset, graph_to_token_ir, parse_token_ir, score_rlvr_candidate,
+        };
+
+        // 1. Lossless bijective round-trip on masked_blend + clamp + div13_mix!
+        for g in [
+            build_ref_masked_blend(),
+            build_ref_clamp(),
+            build_ref_avg_u64(),
+            superoptimize(&build_naive_div13_mix().graph, CostModel::default()).0,
+        ] {
+            let compact = g.compact();
+            let ir = graph_to_token_ir(&compact);
+            let parsed = parse_token_ir(&format!("<nma>{ir}</nma>")).unwrap();
+            assert_eq!(parsed.root_hash(), compact.root_hash(), "Token IR round-trip hash mismatch for {ir}");
+        }
+
+        // 2. RLVR / GRPO Reward Scorer: SAT-proved optimal candidate beats buggy & invalid candidates!
+        let contract = "contract mb\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat";
+        let optimal_ir = "<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>";
+        let buggy_ir = "<nma>a3; v0; v1; v2; and 0 2; or 3 1</nma>";
+        let bad_syntax = "<nma>a3; bogus_op 0 1</nma>";
+
+        let s_opt = score_rlvr_candidate(contract, optimal_ir, None);
+        assert!(s_opt.parse_ok && s_opt.sat_proved);
+        assert!(s_opt.counterexample.is_none());
+        assert!(s_opt.total_reward > 1.5, "expected >1.5 reward for SAT-proved optimal BMI1 graph, got {}", s_opt.total_reward);
+
+        let s_bug = score_rlvr_candidate(contract, buggy_ir, None);
+        assert!(s_bug.parse_ok && !s_bug.sat_proved);
+        assert!(s_bug.counterexample.is_some(), "buggy candidate must return concrete counterexample");
+        assert!(s_bug.total_reward < 0.5);
+
+        let s_bad = score_rlvr_candidate(contract, bad_syntax, None);
+        assert!(!s_bad.parse_ok);
+        assert_eq!(s_bad.total_reward, 0.0);
+
+        // Overflow-checked RLVR reward check: safe vs unsafe bounds on `a * 5 + 7`!
+        let aff_contract = "contract aff\nkind scalar(1)\nspec a * 5 + 7\nverify sat";
+        let aff_ir = "<nma>a1; v0; c 5; mul 0 1; c 7; add 2 3</nma>";
+        let s_safe = score_rlvr_candidate(aff_contract, aff_ir, Some(&[(-1_000_000, 1_000_000)]));
+        assert_eq!(s_safe.overflow_safe, Some(true));
+        let s_ov = score_rlvr_candidate(aff_contract, aff_ir, Some(&[(0, i64::MAX / 2)]));
+        assert_eq!(s_ov.overflow_safe, Some(false));
+        assert!(s_safe.total_reward > s_ov.total_reward);
+
+        // 3. Autonomous Verified Dataset Generator: 60 Merkle-unique rows (single-turn + multi-turn SAT-debug)!
+        let tmp = std::env::temp_dir().join("noema_test_sft_60.jsonl");
+        let stats = generate_verified_dataset(&tmp, 60, 0x2026_0700).unwrap();
+        assert_eq!(stats.total_written, 60);
+        assert!(stats.sat_proved_count > 35);
+        assert!(stats.multi_turn_debug >= 5);
+        let text = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(text.lines().count(), 60);
+        // Verify first JSONL row parses cleanly and has ChatML `messages`!
+        let first = noema::mcp::parse_json(text.lines().next().unwrap()).unwrap();
+        assert!(first.get("messages").is_some());
+        assert!(first.get("merkle_hash").is_some());
+        let _ = fs::remove_file(&tmp);
     }
 }
