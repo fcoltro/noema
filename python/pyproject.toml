@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "noema-lang"
-version = "0.8.0"
+version = "0.9.0"
 description = "Zero-dependency Python SDK & RLVR/GRPO SAT reward bridge for the NOEMA binary graph language and 5-target bare-metal compiler"
 readme = "../README.md"
 requires-python = ">=3.9"

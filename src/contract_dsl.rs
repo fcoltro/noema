@@ -30,6 +30,14 @@ pub enum ContractSpec {
         combine: CombineOp,
         element_graph: Graph,
     },
+    ArrayMapF32 {
+        name: String,
+        element_graph: Graph,
+    },
+    ArrayFilter {
+        name: String,
+        pred_graph: Graph,
+    },
     ArrayScan {
         name: String,
         body_graph: Graph,
@@ -50,6 +58,8 @@ impl ContractSpec {
             | ContractSpec::ScalarExamples { name, .. }
             | ContractSpec::Sort { name, .. }
             | ContractSpec::ArrayFold { name, .. }
+            | ContractSpec::ArrayMapF32 { name, .. }
+            | ContractSpec::ArrayFilter { name, .. }
             | ContractSpec::ArrayScan { name, .. }
             | ContractSpec::ByteScan { name, .. }
             | ContractSpec::DotI8 { name } => name,
@@ -89,8 +99,37 @@ impl ContractSpec {
             } => Some(Program::array_fold(
                 *init,
                 *combine,
-                LoopSchedule::default(),
+                LoopSchedule {
+                    unroll: 4,
+                    accumulators: 2,
+                    use_bmi: true,
+                    use_lea: true,
+                    prefetch_dist: 256,
+                    vectorize_avx2: true,
+                },
                 element_graph.clone(),
+            )),
+            ContractSpec::ArrayMapF32 { element_graph, .. } => Some(Program::array_map_f32(
+                LoopSchedule {
+                    unroll: 4,
+                    accumulators: 1,
+                    use_bmi: true,
+                    use_lea: true,
+                    prefetch_dist: 256,
+                    vectorize_avx2: true,
+                },
+                element_graph.clone(),
+            )),
+            ContractSpec::ArrayFilter { pred_graph, .. } => Some(Program::array_filter(
+                LoopSchedule {
+                    unroll: 1,
+                    accumulators: 1,
+                    use_bmi: true,
+                    use_lea: true,
+                    prefetch_dist: 256,
+                    vectorize_avx2: false,
+                },
+                pred_graph.clone(),
             )),
             ContractSpec::ArrayScan { body_graph, .. } => {
                 Some(Program::array_scan(LoopSchedule::default(), body_graph.clone()))
@@ -121,6 +160,37 @@ impl ContractSpec {
 pub fn parse_contract_file(path: &Path) -> Result<ContractSpec, String> {
     let text = fs::read_to_string(path).map_err(|e| format!("failed reading {}: {e}", path.display()))?;
     parse_contract_str(&text)
+}
+
+/// Parse one or more `contract <name>` blocks from a `.nmac` file or bundle string.
+/// Returns `(raw_contract_block_text, ContractSpec)` for each contract in declaration order.
+pub fn parse_contract_bundle(input: &str) -> Result<Vec<(String, ContractSpec)>, String> {
+    let mut blocks: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    for raw_line in input.lines() {
+        let stripped = raw_line.split('#').next().unwrap_or("").trim();
+        if stripped.is_empty() {
+            continue;
+        }
+        if stripped.starts_with("contract ") && !cur.is_empty() {
+            blocks.push(cur.trim().to_string());
+            cur.clear();
+        }
+        cur.push_str(stripped);
+        cur.push('\n');
+    }
+    if !cur.trim().is_empty() {
+        blocks.push(cur.trim().to_string());
+    }
+    if blocks.is_empty() {
+        return Err("no `contract <name>` blocks found".into());
+    }
+    let mut out = Vec::with_capacity(blocks.len());
+    for blk in blocks {
+        let spec = parse_contract_str(&blk)?;
+        out.push((blk, spec));
+    }
+    Ok(out)
 }
 
 pub fn parse_contract_str(input: &str) -> Result<ContractSpec, String> {
@@ -221,6 +291,23 @@ pub fn parse_contract_str(input: &str) -> Result<ContractSpec, String> {
         });
     }
 
+    if kind == "array_map_f32" || kind == "array_map_f32(2)" {
+        let expr = spec_expr.ok_or("array_map_f32 requires `spec <expr>`")?;
+        let mut parser = ExprParser::new(&expr, 2, VarMode::ArrayMapF32);
+        let element_graph = parser.parse_graph()?;
+        return Ok(ContractSpec::ArrayMapF32 {
+            name,
+            element_graph,
+        });
+    }
+
+    if kind == "array_filter" || kind == "array_filter(2)" {
+        let expr = spec_expr.ok_or("array_filter requires `spec <expr>`")?;
+        let mut parser = ExprParser::new(&expr, 2, VarMode::ArrayFilter);
+        let pred_graph = parser.parse_graph()?;
+        return Ok(ContractSpec::ArrayFilter { name, pred_graph });
+    }
+
     if kind == "array_scan" {
         let expr = spec_expr.ok_or("array_scan requires `spec <expr>`")?;
         let mut parser = ExprParser::new(&expr, 3, VarMode::ArrayScan);
@@ -256,10 +343,12 @@ fn parse_int_literal(s: &str) -> Result<i64, String> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum VarMode {
     Scalar,
     ArrayFold,
+    ArrayMapF32,
+    ArrayFilter,
     ArrayScan,
 }
 
@@ -267,6 +356,7 @@ enum VarMode {
 enum Tok {
     Ident(String),
     Num(i64),
+    FNum(u32),
     LParen,
     RParen,
     Comma,
@@ -411,10 +501,18 @@ impl ExprParser {
                 Tok::Plus | Tok::Minus => {
                     self.bump();
                     let rhs = self.parse_mul()?;
-                    lhs = match tok {
-                        Tok::Plus => self.graph.add(Op::Add(lhs, rhs)),
-                        Tok::Minus => self.graph.add(Op::Sub(lhs, rhs)),
-                        _ => unreachable!(),
+                    lhs = if self.mode == VarMode::ArrayMapF32 {
+                        match tok {
+                            Tok::Plus => self.graph.add(Op::FAdd(lhs, rhs)),
+                            Tok::Minus => self.graph.add(Op::FSub(lhs, rhs)),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match tok {
+                            Tok::Plus => self.graph.add(Op::Add(lhs, rhs)),
+                            Tok::Minus => self.graph.add(Op::Sub(lhs, rhs)),
+                            _ => unreachable!(),
+                        }
                     };
                 }
                 _ => break,
@@ -430,11 +528,20 @@ impl ExprParser {
                 Tok::Star | Tok::Slash | Tok::Percent => {
                     self.bump();
                     let rhs = self.parse_unary()?;
-                    lhs = match tok {
-                        Tok::Star => self.graph.add(Op::Mul(lhs, rhs)),
-                        Tok::Slash => self.graph.add(Op::UDiv(lhs, rhs)),
-                        Tok::Percent => self.graph.add(Op::URem(lhs, rhs)),
-                        _ => unreachable!(),
+                    lhs = if self.mode == VarMode::ArrayMapF32 {
+                        match tok {
+                            Tok::Star => self.graph.add(Op::FMul(lhs, rhs)),
+                            Tok::Slash => self.graph.add(Op::FDiv(lhs, rhs)),
+                            Tok::Percent => return Err("modulo `%` not supported in array_map_f32".into()),
+                            _ => unreachable!(),
+                        }
+                    } else {
+                        match tok {
+                            Tok::Star => self.graph.add(Op::Mul(lhs, rhs)),
+                            Tok::Slash => self.graph.add(Op::UDiv(lhs, rhs)),
+                            Tok::Percent => self.graph.add(Op::URem(lhs, rhs)),
+                            _ => unreachable!(),
+                        }
                     };
                 }
                 _ => break,
@@ -452,6 +559,18 @@ impl ExprParser {
             }
             Some(Tok::Minus) => {
                 self.bump();
+                if self.mode == VarMode::ArrayMapF32 {
+                    if let Some(Tok::FNum(bits)) = self.peek().cloned() {
+                        self.bump();
+                        return Ok(self.graph.fc(-f32::from_bits(bits)));
+                    }
+                    if let Some(Tok::Num(v)) = self.peek().cloned() {
+                        self.bump();
+                        return Ok(self.graph.fc(-(v as f32)));
+                    }
+                    let x = self.parse_unary()?;
+                    return Ok(self.graph.add(Op::FNeg(x)));
+                }
                 if let Some(Tok::Num(v)) = self.peek().cloned() {
                     self.bump();
                     return Ok(self.graph.c(v.wrapping_neg()));
@@ -465,7 +584,20 @@ impl ExprParser {
 
     fn parse_primary(&mut self) -> Result<NodeId, String> {
         match self.bump() {
-            Some(Tok::Num(v)) => Ok(self.graph.c(v)),
+            Some(Tok::Num(v)) => {
+                if self.mode == VarMode::ArrayMapF32 {
+                    Ok(self.graph.fc(v as f32))
+                } else {
+                    Ok(self.graph.c(v))
+                }
+            }
+            Some(Tok::FNum(bits)) => {
+                if self.mode == VarMode::ArrayMapF32 {
+                    Ok(self.graph.fc(f32::from_bits(bits)))
+                } else {
+                    Err("float literal only supported in `kind array_map_f32`".into())
+                }
+            }
             Some(Tok::LParen) => {
                 let inner = self.parse_cmp()?;
                 if self.bump() != Some(Tok::RParen) {
@@ -509,10 +641,20 @@ impl ExprParser {
                 _ => Err(format!("unknown scalar contract variable `{name}`")),
             },
             VarMode::ArrayFold => match name {
-                "x" | "elem" | "arg0" => Ok(0),
-                "p0" | "lo" | "thr" | "threshold" | "arg1" => Ok(1),
-                "p1" | "hi" | "arg2" => Ok(2),
+                "x" | "elem" | "a" | "arg0" => Ok(0),
+                "p0" | "lo" | "thr" | "threshold" | "b" | "arg1" => Ok(1),
+                "p1" | "hi" | "c" | "arg2" => Ok(2),
                 _ => Err(format!("unknown array_fold variable `{name}`")),
+            },
+            VarMode::ArrayMapF32 => match name {
+                "x" | "elem" | "a" | "arg0" => Ok(0),
+                "p0" | "b" | "scale" | "bias" | "alpha" | "arg1" => Ok(1),
+                _ => Err(format!("unknown array_map_f32 variable `{name}`")),
+            },
+            VarMode::ArrayFilter => match name {
+                "x" | "elem" | "a" | "arg0" => Ok(0),
+                "p0" | "thr" | "threshold" | "b" | "arg1" => Ok(1),
+                _ => Err(format!("unknown array_filter variable `{name}`")),
             },
             VarMode::ArrayScan => match name {
                 "state" | "acc" | "arg0" => Ok(0),
@@ -531,16 +673,46 @@ impl ExprParser {
                 Ok(())
             }
         };
+        let is_f32 = self.mode == VarMode::ArrayMapF32;
         match name {
-            "abs" => { expect(1)?; Ok(self.graph.add(Op::Abs(args[0]))) }
+            "abs" => {
+                expect(1)?;
+                Ok(self.graph.add(if is_f32 { Op::FAbs(args[0]) } else { Op::Abs(args[0]) }))
+            }
+            "fabs" => { expect(1)?; Ok(self.graph.add(Op::FAbs(args[0]))) }
+            "fneg" => { expect(1)?; Ok(self.graph.add(Op::FNeg(args[0]))) }
+            "fsqrt" | "sqrt" => { expect(1)?; Ok(self.graph.add(Op::FSqrt(args[0]))) }
+            "fadd" => { expect(2)?; Ok(self.graph.add(Op::FAdd(args[0], args[1]))) }
+            "fsub" => { expect(2)?; Ok(self.graph.add(Op::FSub(args[0], args[1]))) }
+            "fmul" => { expect(2)?; Ok(self.graph.add(Op::FMul(args[0], args[1]))) }
+            "fdiv" => { expect(2)?; Ok(self.graph.add(Op::FDiv(args[0], args[1]))) }
+            "fmin" => { expect(2)?; Ok(self.graph.add(Op::FMin(args[0], args[1]))) }
+            "fmax" => { expect(2)?; Ok(self.graph.add(Op::FMax(args[0], args[1]))) }
+            "fma" | "ffma" => { expect(3)?; Ok(self.graph.add(Op::FFma(args[0], args[1], args[2]))) }
+            "relu" => {
+                expect(1)?;
+                let z = self.graph.fc(0.0);
+                Ok(self.graph.add(Op::FMax(args[0], z)))
+            }
+            "fclamp" => {
+                expect(3)?;
+                let m = self.graph.add(Op::FMax(args[0], args[1]));
+                Ok(self.graph.add(Op::FMin(m, args[2])))
+            }
             "popcnt" => { expect(1)?; Ok(self.graph.add(Op::PopCnt(args[0]))) }
             "clz" => { expect(1)?; Ok(self.graph.add(Op::Clz(args[0]))) }
             "ctz" => { expect(1)?; Ok(self.graph.add(Op::Ctz(args[0]))) }
             "bswap" => { expect(1)?; Ok(self.graph.add(Op::Bswap(args[0]))) }
             "blsr" => { expect(1)?; Ok(self.graph.add(Op::Blsr(args[0]))) }
             "blsi" => { expect(1)?; Ok(self.graph.add(Op::Blsi(args[0]))) }
-            "min" => { expect(2)?; Ok(self.graph.add(Op::MinS(args[0], args[1]))) }
-            "max" => { expect(2)?; Ok(self.graph.add(Op::MaxS(args[0], args[1]))) }
+            "min" => {
+                expect(2)?;
+                Ok(self.graph.add(if is_f32 { Op::FMin(args[0], args[1]) } else { Op::MinS(args[0], args[1]) }))
+            }
+            "max" => {
+                expect(2)?;
+                Ok(self.graph.add(if is_f32 { Op::FMax(args[0], args[1]) } else { Op::MaxS(args[0], args[1]) }))
+            }
             "minu" => { expect(2)?; Ok(self.graph.add(Op::MinU(args[0], args[1]))) }
             "maxu" => { expect(2)?; Ok(self.graph.add(Op::MaxU(args[0], args[1]))) }
             "rol" => { expect(2)?; Ok(self.graph.add(Op::Rol(args[0], args[1]))) }
@@ -549,8 +721,13 @@ impl ExprParser {
             "select" => { expect(3)?; Ok(self.graph.add(Op::Select(args[0], args[1], args[2]))) }
             "clamp" => {
                 expect(3)?;
-                let m = self.graph.add(Op::MaxS(args[0], args[1]));
-                Ok(self.graph.add(Op::MinS(m, args[2])))
+                if is_f32 {
+                    let m = self.graph.add(Op::FMax(args[0], args[1]));
+                    Ok(self.graph.add(Op::FMin(m, args[2])))
+                } else {
+                    let m = self.graph.add(Op::MaxS(args[0], args[1]));
+                    Ok(self.graph.add(Op::MinS(m, args[2])))
+                }
             }
             _ => Err(format!("unknown builtin `{name}` in contract spec")),
         }
@@ -588,8 +765,34 @@ fn tokenize(s: &str) -> Vec<Tok> {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;
                 }
-                let v = s[start..i].parse::<i64>().unwrap_or(0);
-                out.push(Tok::Num(v));
+                let mut is_float = false;
+                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                    is_float = true;
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                }
+                if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    let mut j = i + 1;
+                    if j < bytes.len() && (bytes[j] == b'+' || bytes[j] == b'-') {
+                        j += 1;
+                    }
+                    if j < bytes.len() && bytes[j].is_ascii_digit() {
+                        is_float = true;
+                        i = j;
+                        while i < bytes.len() && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+                if is_float {
+                    let v = s[start..i].parse::<f32>().unwrap_or(0.0);
+                    out.push(Tok::FNum(v.to_bits()));
+                } else {
+                    let v = s[start..i].parse::<i64>().unwrap_or(0);
+                    out.push(Tok::Num(v));
+                }
             }
             continue;
         }

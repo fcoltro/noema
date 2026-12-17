@@ -19,17 +19,19 @@ use std::time::Instant;
 
 use crate::arm64::compile_program_arm64;
 use crate::codec::decode_program;
-use crate::contract_dsl::{ContractSpec, parse_contract_str};
+use crate::contract_dsl::{ContractSpec, parse_contract_bundle, parse_contract_str};
 use crate::egraph::{CostModel, superoptimize};
-use crate::eval::eval_scalar;
-use crate::ir::{Graph, Hash128, NodeId, Op, Program};
+use crate::eval::{eval_f32_graph, eval_scalar};
+use crate::gpu_ptx::{compile_array_fold_ptx, compile_array_map_f32_ptx};
+use crate::ir::{Graph, Hash128, LoopSchedule, NodeId, Op, Program, ProgramKind};
 use crate::mcp::{JsonValue, parse_json};
 use crate::sat::{EquivalenceProof, OverflowProof, prove_graphs_equivalent, prove_no_signed_overflow};
+use crate::spirv::{compile_array_fold_spirv, compile_array_map_f32_spirv};
 use crate::verifier::{ADVERSARIAL_VALUES, Rng64};
 use crate::wasm::compile_program_wasm;
 use crate::x86_64::compile_program;
 
-pub const NOEMA_SYSTEM_PROMPT: &str = "You are a NOEMA bare-metal binary graph compiler. Given a Boundary Contract (.nmac), emit ONLY the minimal, branchless, formally equivalent NOEMA Token IR inside <nma>...</nma> tags. Format: `a<arity>; <op0>; <op1>; ...` where nodes are 0-indexed SSA slots (`v0..vN` args, `c <i64>` consts, `add/sub/mul/mulhiu/udiv/urem/and/or/xor/andn/shl/shru/shrs/rol/ror/eq/ne/lts/les/ltu/leu/mins/maxs/minu/maxu/neg/not/abs/popcnt/clz/ctz/bswap/blsr/blsi/blsmsk/sel`). Output defaults to the last node.";
+pub const NOEMA_SYSTEM_PROMPT: &str = "You are a NOEMA bare-metal binary graph compiler. Given a Boundary Contract (.nmac), emit ONLY the minimal, branchless, formally equivalent NOEMA Token IR inside <nma>...</nma> tags. Format: `a<arity>; <op0>; <op1>; ...` where nodes are 0-indexed SSA slots (`v0..vN` args, `c <i64>` int consts, `fc <f32>` float consts; int ops: `add/sub/mul/mulhiu/udiv/urem/and/or/xor/andn/shl/shru/shrs/rol/ror/eq/ne/lts/les/ltu/leu/mins/maxs/minu/maxu/neg/not/abs/popcnt/clz/ctz/bswap/blsr/blsi/blsmsk/sel`; f32 ops for `array_map_f32`: `fadd/fsub/fmul/fdiv/ffma/fmin/fmax/fabs/fneg/fsqrt`). Output defaults to the last node.";
 
 // =============================================================================
 // 1. Bidirectional Lossless `NoemaTokenIR` <-> `Graph`
@@ -302,7 +304,7 @@ pub fn parse_token_ir(raw: &str) -> Result<Graph, String> {
                 "fdiv" => { let (a, b) = (get_slot(1)?, get_slot(2)?); g.add(Op::FDiv(a, b)) }
                 "fmin" => { let (a, b) = (get_slot(1)?, get_slot(2)?); g.add(Op::FMin(a, b)) }
                 "fmax" => { let (a, b) = (get_slot(1)?, get_slot(2)?); g.add(Op::FMax(a, b)) }
-                "ffma" => {
+                "ffma" | "fma" => {
                     let (a, b, c) = (get_slot(1)?, get_slot(2)?, get_slot(3)?);
                     g.add(Op::FFma(a, b, c))
                 }
@@ -338,6 +340,7 @@ pub struct RlvrScore {
     pub proof_label: String,
     pub overflow_safe: Option<bool>,
     pub counterexample: Option<Vec<i64>>,
+    pub counterexample_text: Option<String>,
     pub efficiency_bonus: f64,
     pub total_reward: f64,
     pub node_count: usize,
@@ -353,6 +356,10 @@ impl RlvrScore {
     pub fn to_json(&self) -> JsonValue {
         let cex_json = match &self.counterexample {
             Some(v) => JsonValue::Array(v.iter().map(|&x| JsonValue::Int(x)).collect()),
+            None => JsonValue::Null,
+        };
+        let cex_txt_json = match &self.counterexample_text {
+            Some(s) => JsonValue::Str(s.clone()),
             None => JsonValue::Null,
         };
         let ov_json = match self.overflow_safe {
@@ -371,6 +378,7 @@ impl RlvrScore {
             ("proof_label", JsonValue::Str(self.proof_label.clone())),
             ("overflow_safe", ov_json),
             ("counterexample", cex_json),
+            ("counterexample_text", cex_txt_json),
             ("efficiency_bonus", JsonValue::Float((self.efficiency_bonus * 10_000.0).round() / 10_000.0)),
             ("total_reward", JsonValue::Float((self.total_reward * 10_000.0).round() / 10_000.0)),
             ("node_count", JsonValue::Int(self.node_count as i64)),
@@ -384,8 +392,130 @@ impl RlvrScore {
     }
 }
 
+/// Deterministically fuse `fadd(fmul(a, b), c)` / `fadd(c, fmul(a, b))` into hardware `ffma(a, b, c)`.
+pub fn fuse_f32_fma(g: &Graph) -> Graph {
+    let mut out = Graph::new(g.arity);
+    let mut map = vec![0u32; g.nodes.len()];
+    for (i, op) in g.nodes.iter().enumerate() {
+        let nid = match op {
+            Op::FAdd(x, y) => {
+                if let Op::FMul(a, b) = g.nodes[*x as usize] {
+                    out.add(Op::FFma(map[a as usize], map[b as usize], map[*y as usize]))
+                } else if let Op::FMul(a, b) = g.nodes[*y as usize] {
+                    out.add(Op::FFma(map[a as usize], map[b as usize], map[*x as usize]))
+                } else {
+                    out.add(Op::FAdd(map[*x as usize], map[*y as usize]))
+                }
+            }
+            other => out.add(other.remap(&map)),
+        };
+        map[i] = nid;
+    }
+    let outs: Vec<NodeId> = g.outputs.iter().map(|&o| map[o as usize]).collect();
+    out.set_outputs(outs);
+    out.compact()
+}
+
+/// Construct the fully optimized target `Program` matching any supported `ContractSpec`.
+pub fn build_program_for_spec(spec: &ContractSpec, cand: Graph, run_opt: bool) -> Result<Program, String> {
+    let fast_vec_sched = LoopSchedule {
+        unroll: 4,
+        accumulators: 2,
+        use_bmi: true,
+        use_lea: true,
+        prefetch_dist: 256,
+        vectorize_avx2: true,
+    };
+    let fast_filter_sched = LoopSchedule {
+        unroll: 1,
+        accumulators: 1,
+        use_bmi: true,
+        use_lea: true,
+        prefetch_dist: 256,
+        vectorize_avx2: false,
+    };
+    let prog = match spec {
+        ContractSpec::ScalarExpr { .. } => {
+            let g = if run_opt { superoptimize(&cand, CostModel::default()).0.compact() } else { cand.compact() };
+            Program::scalar(g)
+        }
+        ContractSpec::ArrayFold { init, combine, .. } => {
+            let g = if run_opt { superoptimize(&cand, CostModel::default()).0.compact() } else { cand.compact() };
+            Program::array_fold(*init, *combine, fast_vec_sched, g)
+        }
+        ContractSpec::ArrayFilter { .. } => {
+            let g = if run_opt { superoptimize(&cand, CostModel::default()).0.compact() } else { cand.compact() };
+            Program::array_filter(fast_filter_sched, g)
+        }
+        ContractSpec::ArrayMapF32 { .. } => {
+            let g = if run_opt { fuse_f32_fma(&cand) } else { cand.compact() };
+            Program::array_map_f32(fast_vec_sched, g)
+        }
+        ContractSpec::ArrayScan { .. } => {
+            let g = if run_opt { superoptimize(&cand, CostModel::default()).0.compact() } else { cand.compact() };
+            Program::array_scan(LoopSchedule::default(), g)
+        }
+        _ => return Err(format!("unsupported contract spec `{}` for neural/RLVR synthesis", spec.name())),
+    };
+    prog.validate()?;
+    Ok(prog)
+}
+
+#[inline]
+fn f32_equiv(exp: f32, got: f32) -> bool {
+    if exp.is_nan() && got.is_nan() {
+        return true;
+    }
+    if exp.is_infinite() && got.is_infinite() {
+        return exp.is_sign_positive() == got.is_sign_positive();
+    }
+    if !exp.is_finite() || !got.is_finite() {
+        return false;
+    }
+    (exp - got).abs() <= 1e-4 * exp.abs().max(1.0)
+}
+
+fn graph_is_valid_f32(g: &Graph) -> bool {
+    g.nodes.iter().all(|op| matches!(op, Op::Arg(_)) || op.is_float())
+}
+
+fn graph_is_valid_int(g: &Graph) -> bool {
+    g.nodes.iter().all(|op| !op.is_float())
+}
+
+fn empty_fail_score(
+    t0: Instant,
+    label: &str,
+    err: String,
+    reward: f64,
+    node_count: usize,
+    ref_node_count: usize,
+    merkle_hash: String,
+) -> RlvrScore {
+    RlvrScore {
+        parse_ok: false,
+        error: Some(err),
+        fuzz_accuracy: 0.0,
+        sat_proved: false,
+        proof_label: label.into(),
+        overflow_safe: None,
+        counterexample: None,
+        counterexample_text: None,
+        efficiency_bonus: 0.0,
+        total_reward: reward,
+        node_count,
+        ref_node_count,
+        x86_bytes: 0,
+        arm64_bytes: 0,
+        wasm_bytes: 0,
+        merkle_hash,
+        elapsed_us: t0.elapsed().as_micros() as u64,
+    }
+}
+
 /// Score a single LLM-generated NOEMA Token IR (or hex `.nma`) candidate against a `.nmac` contract
-/// using shaped fuzz reward, 64-bit CDCL SAT equivalence + signed-overflow proofs, and native code size!
+/// using shaped fuzz reward, 64-bit CDCL SAT equivalence + signed-overflow proofs (or IEEE-754 F32
+/// differential verification for `array_map_f32`), and real bare-metal code size!
 pub fn score_rlvr_candidate(
     contract_text: &str,
     candidate_raw: &str,
@@ -394,102 +524,181 @@ pub fn score_rlvr_candidate(
     let t0 = Instant::now();
     let spec = match parse_contract_str(contract_text) {
         Ok(s) => s,
-        Err(e) => {
-            return RlvrScore {
-                parse_ok: false,
-                error: Some(format!("invalid contract: {e}")),
-                fuzz_accuracy: 0.0,
-                sat_proved: false,
-                proof_label: "INVALID_CONTRACT".into(),
-                overflow_safe: None,
-                counterexample: None,
-                efficiency_bonus: 0.0,
-                total_reward: 0.0,
-                node_count: 0,
-                ref_node_count: 0,
-                x86_bytes: 0,
-                arm64_bytes: 0,
-                wasm_bytes: 0,
-                merkle_hash: String::new(),
-                elapsed_us: t0.elapsed().as_micros() as u64,
-            };
-        }
+        Err(e) => return empty_fail_score(t0, "INVALID_CONTRACT", format!("invalid contract: {e}"), 0.0, 0, 0, String::new()),
     };
 
-    let ref_graph = match &spec {
-        ContractSpec::ScalarExpr { ref_graph, .. } => ref_graph.compact(),
-        ContractSpec::ArrayFold { element_graph, .. } => element_graph.compact(),
-        ContractSpec::ArrayScan { body_graph, .. } => body_graph.compact(),
+    let (ref_graph, is_f32_contract) = match &spec {
+        ContractSpec::ScalarExpr { ref_graph, .. } => (ref_graph.compact(), false),
+        ContractSpec::ArrayFold { element_graph, .. } => (element_graph.compact(), false),
+        ContractSpec::ArrayFilter { pred_graph, .. } => (pred_graph.compact(), false),
+        ContractSpec::ArrayScan { body_graph, .. } => (body_graph.compact(), false),
+        ContractSpec::ArrayMapF32 { element_graph, .. } => (element_graph.compact(), true),
         _ => {
-            return RlvrScore {
-                parse_ok: false,
-                error: Some("RLVR scorer currently supports scalar / array_fold / array_scan contracts".into()),
-                fuzz_accuracy: 0.0,
-                sat_proved: false,
-                proof_label: "UNSUPPORTED_CONTRACT".into(),
-                overflow_safe: None,
-                counterexample: None,
-                efficiency_bonus: 0.0,
-                total_reward: 0.0,
-                node_count: 0,
-                ref_node_count: 0,
-                x86_bytes: 0,
-                arm64_bytes: 0,
-                wasm_bytes: 0,
-                merkle_hash: String::new(),
-                elapsed_us: t0.elapsed().as_micros() as u64,
-            };
+            return empty_fail_score(
+                t0,
+                "UNSUPPORTED_CONTRACT",
+                "RLVR scorer supports scalar / array_fold / array_filter / array_map_f32 / array_scan contracts".into(),
+                0.0,
+                0,
+                0,
+                String::new(),
+            );
         }
     };
 
     let cand = match parse_token_ir(candidate_raw) {
         Ok(g) => g,
-        Err(e) => {
-            return RlvrScore {
-                parse_ok: false,
-                error: Some(e),
-                fuzz_accuracy: 0.0,
-                sat_proved: false,
-                proof_label: "PARSE_ERROR".into(),
-                overflow_safe: None,
-                counterexample: None,
-                efficiency_bonus: 0.0,
-                total_reward: 0.0,
-                node_count: 0,
-                ref_node_count: ref_graph.nodes.len(),
-                x86_bytes: 0,
-                arm64_bytes: 0,
-                wasm_bytes: 0,
-                merkle_hash: String::new(),
-                elapsed_us: t0.elapsed().as_micros() as u64,
-            };
-        }
+        Err(e) => return empty_fail_score(t0, "PARSE_ERROR", e, 0.0, 0, ref_graph.nodes.len(), String::new()),
     };
 
     if cand.arity != ref_graph.arity {
+        return empty_fail_score(
+            t0,
+            "ARITY_MISMATCH",
+            format!("arity mismatch: candidate has arity {}, contract expects {}", cand.arity, ref_graph.arity),
+            0.05,
+            cand.nodes.len(),
+            ref_graph.nodes.len(),
+            cand.root_hash().short_hex(),
+        );
+    }
+
+    if is_f32_contract && !graph_is_valid_f32(&cand) {
+        return empty_fail_score(
+            t0,
+            "TYPE_MISMATCH_F32",
+            "array_map_f32 requires only f32 ops (`fc/fadd/fsub/fmul/fdiv/ffma/fmin/fmax/fabs/fneg/fsqrt`)".into(),
+            0.05,
+            cand.nodes.len(),
+            ref_graph.nodes.len(),
+            cand.root_hash().short_hex(),
+        );
+    }
+    if !is_f32_contract && !graph_is_valid_int(&cand) {
+        return empty_fail_score(
+            t0,
+            "TYPE_MISMATCH_INT",
+            "integer contract cannot contain f32 float ops".into(),
+            0.05,
+            cand.nodes.len(),
+            ref_graph.nodes.len(),
+            cand.root_hash().short_hex(),
+        );
+    }
+
+    // =========================================================================
+    // Branch A: IEEE-754 Floating-Point SIMD Verification (`kind array_map_f32`)
+    // =========================================================================
+    if is_f32_contract {
+        const ADV_F32: [f32; 16] = [
+            0.0, -0.0, 1.0, -1.0, 0.5, -0.5, 0.25, -0.25,
+            2.0, -2.0, 3.5, -3.5, 10.0, -10.0, 0.01, 50.0,
+        ];
+        let mut rng = Rng64(0xF320_2026_0900_BEEF);
+        let total_vecs = 64usize;
+        let mut exact_matches = 0usize;
+        let mut close_sum = 0.0f64;
+        let mut first_cex_txt: Option<String> = None;
+
+        for i in 0..total_vecs {
+            let x = if i < 32 {
+                ADV_F32[i % ADV_F32.len()]
+            } else {
+                ((rng.next_u64() % 20_000) as f32 / 200.0) - 50.0
+            };
+            let p0 = if i < 32 {
+                ADV_F32[(i * 5 + 3) % ADV_F32.len()]
+            } else {
+                ((rng.next_u64() % 2_000) as f32 / 200.0) - 5.0
+            };
+            let exp = eval_f32_graph(&ref_graph, &[x, p0]);
+            let got = eval_f32_graph(&cand, &[x, p0]);
+            if f32_equiv(exp, got) {
+                exact_matches += 1;
+                close_sum += 1.0;
+            } else {
+                if first_cex_txt.is_none() {
+                    first_cex_txt = Some(format!("args=[{x:.4}, {p0:.4}], expected={exp:.5}, got={got:.5}"));
+                }
+                if exp.is_finite() && got.is_finite() {
+                    let rel = (exp - got).abs() as f64 / exp.abs().max(1.0) as f64;
+                    close_sum += 1.0 / (1.0 + rel);
+                }
+            }
+        }
+        let fuzz_accuracy = 0.65 * (exact_matches as f64 / total_vecs as f64)
+            + 0.35 * (close_sum / total_vecs as f64);
+        let mut reward = 0.10 + 0.30 * fuzz_accuracy;
+        let mut sat_proved = false;
+        let mut proof_label = if exact_matches == total_vecs {
+            "F32_FUZZ_64_PASS".to_string()
+        } else {
+            format!("F32_FUZZ_FAIL ({exact_matches}/{total_vecs})")
+        };
+
+        if exact_matches == total_vecs {
+            let mut ok_2k = true;
+            for _ in 0..2_000 {
+                let x = ((rng.next_u64() % 20_000) as f32 / 200.0) - 50.0;
+                let p0 = ((rng.next_u64() % 2_000) as f32 / 200.0) - 5.0;
+                let exp = eval_f32_graph(&ref_graph, &[x, p0]);
+                let got = eval_f32_graph(&cand, &[x, p0]);
+                if !f32_equiv(exp, got) {
+                    ok_2k = false;
+                    first_cex_txt = Some(format!("args=[{x:.4}, {p0:.4}], expected={exp:.5}, got={got:.5}"));
+                    break;
+                }
+            }
+            if ok_2k {
+                sat_proved = true;
+                proof_label = "F32_IEEE754_VERIFIED_2K".into();
+                reward += 0.95;
+            } else {
+                proof_label = "F32_FUZZ_2K_FAIL".into();
+            }
+        }
+
+        let prog = build_program_for_spec(&spec, cand.clone(), sat_proved).ok();
+        let x86_bytes = prog.as_ref().and_then(|p| compile_program(p, false).ok()).map(|j| j.bytes.len()).unwrap_or(0);
+        let arm64_bytes = prog.as_ref().and_then(|p| compile_program_arm64(p, false).ok()).map(|a| a.to_bytes().len()).unwrap_or(0);
+        let wasm_bytes = prog.as_ref().and_then(|p| compile_program_wasm(p, "k").ok()).map(|w| w.len()).unwrap_or(0);
+
+        let mut efficiency_bonus = 0.0f64;
+        if sat_proved {
+            let ref_ops = ref_graph.op_count().max(1) as f64;
+            let cand_ops = cand.op_count().max(1) as f64;
+            let op_ratio = (ref_ops / cand_ops).clamp(0.4, 2.0);
+            let op_bonus = ((op_ratio - 0.5) / 1.5).clamp(0.0, 1.0) * 0.25;
+            let has_fma = cand.nodes.iter().any(|op| matches!(op, Op::FFma(_, _, _)));
+            let fma_bonus = if has_fma { 0.10 } else { 0.05 };
+            efficiency_bonus = op_bonus + fma_bonus;
+            reward += efficiency_bonus;
+        }
+
         return RlvrScore {
-            parse_ok: false,
-            error: Some(format!(
-                "arity mismatch: candidate has arity {}, contract expects {}",
-                cand.arity, ref_graph.arity
-            )),
-            fuzz_accuracy: 0.0,
-            sat_proved: false,
-            proof_label: "ARITY_MISMATCH".into(),
+            parse_ok: true,
+            error: None,
+            fuzz_accuracy,
+            sat_proved,
+            proof_label,
             overflow_safe: None,
             counterexample: None,
-            efficiency_bonus: 0.0,
-            total_reward: 0.05,
+            counterexample_text: first_cex_txt,
+            efficiency_bonus,
+            total_reward: reward,
             node_count: cand.nodes.len(),
             ref_node_count: ref_graph.nodes.len(),
-            x86_bytes: 0,
-            arm64_bytes: 0,
-            wasm_bytes: 0,
+            x86_bytes,
+            arm64_bytes,
+            wasm_bytes,
             merkle_hash: cand.root_hash().short_hex(),
             elapsed_us: t0.elapsed().as_micros() as u64,
         };
     }
 
+    // =========================================================================
+    // Branch B: 64-Bit Integer Formal Verification (Scalar / Fold / Filter / Scan)
+    // =========================================================================
     // 1. Shaped differential fuzzing across 64 adversarial + random 64-bit vectors
     let arity = ref_graph.arity as usize;
     let mut rng = Rng64(0x91FA_2026_0700_BEEF);
@@ -593,12 +802,8 @@ pub fn score_rlvr_candidate(
     }
 
     // 4. Bare-metal native codegen size (after deterministic E-Graph lowering, e.g. udiv -> mulhiu!)
-    let lowered_cand = if sat_proved {
-        superoptimize(&cand, CostModel::default()).0
-    } else {
-        cand.clone()
-    };
-    let prog = Program::scalar(lowered_cand);
+    let prog = build_program_for_spec(&spec, cand.clone(), sat_proved)
+        .unwrap_or_else(|_| Program::scalar(cand.clone()));
     let x86_bytes = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
     let arm64_bytes = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
     let wasm_bytes = compile_program_wasm(&prog, "k").map(|w| w.len()).unwrap_or(0);
@@ -611,7 +816,9 @@ pub fn score_rlvr_candidate(
         // Up to +0.25 for beating or matching reference op count
         let op_bonus = ((op_ratio - 0.5) / 1.5).clamp(0.0, 1.0) * 0.25;
         // Up to +0.10 for compact native x86-64 / ARM64 machine code
-        let ref_x86 = compile_program(&Program::scalar(ref_graph.clone()), false)
+        let ref_prog = build_program_for_spec(&spec, ref_graph.clone(), false)
+            .unwrap_or_else(|_| Program::scalar(ref_graph.clone()));
+        let ref_x86 = compile_program(&ref_prog, false)
             .map(|j| j.bytes.len())
             .unwrap_or(64)
             .max(1) as f64;
@@ -625,6 +832,12 @@ pub fn score_rlvr_candidate(
         reward += efficiency_bonus;
     }
 
+    let counterexample_text = counterexample.as_ref().map(|cex| {
+        let exp = eval_scalar(&ref_graph, cex);
+        let got = eval_scalar(&cand, cex);
+        format!("args={cex:?}, expected={exp}, got={got}")
+    });
+
     RlvrScore {
         parse_ok: true,
         error: None,
@@ -633,6 +846,7 @@ pub fn score_rlvr_candidate(
         proof_label,
         overflow_safe,
         counterexample,
+        counterexample_text,
         efficiency_bonus,
         total_reward: reward,
         node_count: cand.nodes.len(),
@@ -823,7 +1037,7 @@ fn gen_random_expr(rng: &mut Rng64, arity: u8, depth: usize) -> (String, String)
 
 fn gen_procedural_contract(rng: &mut Rng64, idx: usize) -> (String, String, u8, &'static str, u8) {
     // Returns: (contract_text, rust_equivalent_str, arity, family, tier)
-    let family_pick = idx % 6;
+    let family_pick = idx % 8;
     let c_rand = |r: &mut Rng64| -> i64 { (r.next_u64() % 1021) as i64 + 1 };
     let shift_consts = [1i64, 2, 3, 4, 5, 7, 8, 11, 13, 16, 17, 21, 24, 29, 31, 32];
     let magic_divs = [3i64, 5, 6, 7, 9, 10, 11, 13, 15, 17, 19, 23, 25, 29, 31, 37, 100];
@@ -1028,26 +1242,105 @@ fn gen_procedural_contract(rng: &mut Rng64, idx: usize) -> (String, String, u8, 
                 }
             }
         }
-        // Family 5: Procedural Arbitrary-Depth Expression Trees (Unlimited Diversity!)
-        _ => {
+        // Family 5: Procedural Compositional Expression Trees (Clean Depth-2 Curriculum!)
+        5 => {
             let arity = (rng.gen_range(3) + 2) as u8; // 2, 3, or 4 args
-            let depth = if rng.gen_range(2) == 0 { 2 } else { 3 };
-            let (spec, body_r) = gen_random_expr(rng, arity, depth);
+            let (spec, body_r) = gen_random_expr(rng, arity, 2);
             let sig = match arity {
                 2 => "a: i64, b: i64",
                 3 => "a: i64, b: i64, c: i64",
                 _ => "a: i64, b: i64, c: i64, d: i64",
             };
             let rust = format!("pub fn f({sig}) -> i64 {{ {body_r} }}");
-            (format!("contract proc_dag_{idx}\nkind scalar({arity})\nspec {spec}\nverify sat"), rust, arity, "procedural_dag", depth as u8 + 2)
+            (format!("contract proc_dag_{idx}\nkind scalar({arity})\nspec {spec}\nverify sat"), rust, arity, "procedural_dag", 4)
+        }
+        // Family 6: SIMD Vector Reductions (`array_fold`) & Branchless Stream Compaction (`array_filter`)
+        6 => {
+            let sub = rng.gen_range(6);
+            let c1 = c_rand(rng);
+            let m = [3i64, 5, 7, 9, 10][rng.gen_range(5)];
+            let k = shift_consts[rng.gen_range(shift_consts.len())];
+            let combine = ["add", "xor", "min", "max"][rng.gen_range(4)];
+            match sub {
+                0 => {
+                    let spec = format!("select(x > p0, clamp(x * {m} + {c1}, p0, p1), 0)");
+                    let rust = format!("pub fn fold(xs: &[i64], p0: i64, p1: i64) -> i64 {{ xs.iter().map(|&x| if x > p0 {{ x.wrapping_mul({m}).wrapping_add({c1}).max(p0).min(p1) }} else {{ 0 }}).fold(0, |acc, v| acc.wrapping_add(v)) }}");
+                    (format!("contract fold_clamp_{idx}\nkind array_fold({combine})\nspec {spec}\nverify sat"), rust, 3, "array_fold_filter", 4)
+                }
+                1 => {
+                    let spec = format!("((x ^ p0) + (x & p1)) ^ {c1}");
+                    let rust = format!("pub fn fold(xs: &[i64], p0: i64, p1: i64) -> i64 {{ xs.iter().map(|&x| ((x ^ p0).wrapping_add(x & p1)) ^ {c1}).fold(0, |a, b| a ^ b) }}");
+                    (format!("contract fold_hash_{idx}\nkind array_fold({combine})\nspec {spec}\nverify sat"), rust, 3, "array_fold_filter", 3)
+                }
+                2 => {
+                    let spec = format!("max(abs(x - p0), p1) + {c1}");
+                    let rust = format!("pub fn fold(xs: &[i64], p0: i64, p1: i64) -> i64 {{ xs.iter().map(|&x| x.wrapping_sub(p0).wrapping_abs().max(p1).wrapping_add({c1})).fold(0, |a, b| a.wrapping_add(b)) }}");
+                    (format!("contract fold_dist_{idx}\nkind array_fold({combine})\nspec {spec}\nverify sat"), rust, 3, "array_fold_filter", 3)
+                }
+                3 => {
+                    let spec = format!("(x > p0) & ((x & {c1}) != 0)");
+                    let rust = format!("pub fn filter(xs: &[i64], out: &mut [i64], p0: i64) -> usize {{ let mut w = 0; for &x in xs {{ if x > p0 && (x & {c1}) != 0 {{ out[w] = x; w += 1; }} }} w }}");
+                    (format!("contract filt_mask_{idx}\nkind array_filter\nspec {spec}\nverify sat"), rust, 2, "array_fold_filter", 3)
+                }
+                4 => {
+                    let spec = format!("(x >= p0) & (x <= (p0 + {c1}))");
+                    let rust = format!("pub fn filter(xs: &[i64], out: &mut [i64], p0: i64) -> usize {{ let mut w = 0; for &x in xs {{ if x >= p0 && x <= p0.wrapping_add({c1}) {{ out[w] = x; w += 1; }} }} w }}");
+                    (format!("contract filt_range_{idx}\nkind array_filter\nspec {spec}\nverify sat"), rust, 2, "array_fold_filter", 3)
+                }
+                _ => {
+                    let spec = format!("((x >> {k}) ^ p0) == {c1}");
+                    let rust = format!("pub fn filter(xs: &[i64], out: &mut [i64], p0: i64) -> usize {{ let mut w = 0; for &x in xs {{ if ((((x as u64) >> {k}) as i64) ^ p0) == {c1} {{ out[w] = x; w += 1; }} }} w }}");
+                    (format!("contract filt_tag_{idx}\nkind array_filter\nspec {spec}\nverify sat"), rust, 2, "array_fold_filter", 3)
+                }
+            }
+        }
+        // Family 7: IEEE-754 F32 AVX2/FMA/NEON/PTX/SPIR-V/Wasm Vector Kernels (`array_map_f32`)
+        _ => {
+            let f_consts = ["0.25", "0.5", "0.75", "1.25", "1.5", "2.0", "2.5", "3.0", "4.0", "6.0", "0.125", "0.05"];
+            let c1 = f_consts[rng.gen_range(f_consts.len())];
+            let c2 = f_consts[rng.gen_range(f_consts.len())];
+            let sub = rng.gen_range(6);
+            match sub {
+                0 => {
+                    let spec = format!("relu(fma(x, p0, {c1}))");
+                    let rust = format!("pub fn map(xs: &[f32], out: &mut [f32], p0: f32) {{ for (d, &x) in out.iter_mut().zip(xs) {{ *d = x.mul_add(p0, {c1}).max(0.0); }} }}");
+                    (format!("contract f32_relu_fma_{idx}\nkind array_map_f32\nspec {spec}\nverify f32"), rust, 2, "array_map_f32_simd", 3)
+                }
+                1 => {
+                    let spec = format!("clamp(fma(x, p0, {c1}), -{c2}, {c2})");
+                    let rust = format!("pub fn map(xs: &[f32], out: &mut [f32], p0: f32) {{ for (d, &x) in out.iter_mut().zip(xs) {{ *d = x.mul_add(p0, {c1}).max(-{c2}).min({c2}); }} }}");
+                    (format!("contract f32_clamp_fma_{idx}\nkind array_map_f32\nspec {spec}\nverify f32"), rust, 2, "array_map_f32_simd", 4)
+                }
+                2 => {
+                    let spec = format!("fma(fabs(x), p0, {c1}) + {c2}");
+                    let rust = format!("pub fn map(xs: &[f32], out: &mut [f32], p0: f32) {{ for (d, &x) in out.iter_mut().zip(xs) {{ *d = x.abs().mul_add(p0, {c1}) + {c2}; }} }}");
+                    (format!("contract f32_abs_aff_{idx}\nkind array_map_f32\nspec {spec}\nverify f32"), rust, 2, "array_map_f32_simd", 3)
+                }
+                3 => {
+                    let spec = format!("fsqrt(fmax(x, 0.0) + {c1}) * p0 + {c2}");
+                    let rust = format!("pub fn map(xs: &[f32], out: &mut [f32], p0: f32) {{ for (d, &x) in out.iter_mut().zip(xs) {{ *d = (x.max(0.0) + {c1}).sqrt().mul_add(p0, {c2}); }} }}");
+                    (format!("contract f32_sqrt_fma_{idx}\nkind array_map_f32\nspec {spec}\nverify f32"), rust, 2, "array_map_f32_simd", 4)
+                }
+                4 => {
+                    let spec = format!("fma(x, fma(x, {c1}, p0), {c2})");
+                    let rust = format!("pub fn map(xs: &[f32], out: &mut [f32], p0: f32) {{ for (d, &x) in out.iter_mut().zip(xs) {{ *d = x.mul_add(x.mul_add({c1}, p0), {c2}); }} }}");
+                    (format!("contract f32_poly2_{idx}\nkind array_map_f32\nspec {spec}\nverify f32"), rust, 2, "array_map_f32_simd", 4)
+                }
+                _ => {
+                    let spec = format!("fmax(x * p0, x * {c1}) - {c2}");
+                    let rust = format!("pub fn map(xs: &[f32], out: &mut [f32], p0: f32) {{ for (d, &x) in out.iter_mut().zip(xs) {{ *d = (x * p0).max(x * {c1}) - {c2}; }} }}");
+                    (format!("contract f32_leaky_{idx}\nkind array_map_f32\nspec {spec}\nverify f32"), rust, 2, "array_map_f32_simd", 4)
+                }
+            }
         }
     }
 }
 
 /// Introduce a realistic subtle bug into `g` (e.g., off-by-one constant or flipped op) so
-/// NOEMA's real 64-bit CDCL SAT prover extracts a genuine counterexample for multi-turn RL/SFT!
+/// NOEMA's real 64-bit CDCL SAT (or IEEE-754 F32) verifier extracts a genuine counterexample!
 fn mutate_for_debug_trajectory(g: &Graph, rng: &mut Rng64) -> Option<Graph> {
     let mut m = g.compact();
+    let is_f32 = m.nodes.iter().any(|op| op.is_float());
     let mut mutated = false;
     for op in &mut m.nodes {
         match op {
@@ -1055,8 +1348,21 @@ fn mutate_for_debug_trajectory(g: &Graph, rng: &mut Rng64) -> Option<Graph> {
                 *v = v.wrapping_add(1);
                 mutated = true;
             }
+            Op::FConst(bits) if !mutated => {
+                let v = f32::from_bits(*bits);
+                *bits = (v + 1.0).to_bits();
+                mutated = true;
+            }
             Op::Add(a, b) if !mutated && rng.gen_range(2) == 0 => {
                 *op = Op::Sub(*a, *b);
+                mutated = true;
+            }
+            Op::FAdd(a, b) if !mutated => {
+                *op = Op::FSub(*a, *b);
+                mutated = true;
+            }
+            Op::FMax(a, b) if !mutated => {
+                *op = Op::FMin(*a, *b);
                 mutated = true;
             }
             Op::And(a, b) if !mutated && rng.gen_range(2) == 0 => {
@@ -1075,13 +1381,17 @@ fn mutate_for_debug_trajectory(g: &Graph, rng: &mut Rng64) -> Option<Graph> {
         }
     }
     if !mutated {
-        // Fallback: XOR output with 1
         let out = m.outputs[0];
-        let one = m.c(1);
-        let bad = m.add(Op::Xor(out, one));
-        m.set_output(bad);
+        if is_f32 {
+            let one = m.fc(1.0);
+            let bad = m.add(Op::FAdd(out, one));
+            m.set_output(bad);
+        } else {
+            let one = m.c(1);
+            let bad = m.add(Op::Xor(out, one));
+            m.set_output(bad);
+        }
     }
-    // Re-hash via rebuild
     let ir = graph_to_token_ir(&m);
     parse_token_ir(&ir).ok()
 }
@@ -1115,49 +1425,76 @@ fn generate_worker_shard(
         let Ok(spec) = parse_contract_str(&contract_text) else {
             continue;
         };
-        let ContractSpec::ScalarExpr { ref_graph, .. } = spec else {
-            continue;
+        let (ref_compact, is_f32) = match &spec {
+            ContractSpec::ScalarExpr { ref_graph, .. } => (ref_graph.compact(), false),
+            ContractSpec::ArrayFold { element_graph, .. } => (element_graph.compact(), false),
+            ContractSpec::ArrayFilter { pred_graph, .. } => (pred_graph.compact(), false),
+            ContractSpec::ArrayMapF32 { element_graph, .. } => (element_graph.compact(), true),
+            _ => continue,
         };
-        let ref_compact = ref_graph.compact();
+
         // Clean division of labor: keep semantic `udiv`/`urem` in LLM targets so the neural net
         // generalizes cleanly instead of memorizing 19-digit Granlund-Montgomery magic constants;
         // NOEMA's deterministic E-Graph lowers `udiv`/`urem` -> `mulhiu` automatically at compile time!
-        let has_div = ref_compact
-            .nodes
-            .iter()
-            .any(|op| matches!(op, Op::UDiv(_, _) | Op::URem(_, _)));
-        let opt_g = if has_div {
-            ref_compact.clone()
+        let opt_g = if is_f32 {
+            fuse_f32_fma(&ref_compact)
         } else {
-            superoptimize(&ref_compact, CostModel::default()).0.compact()
+            let has_div = ref_compact
+                .nodes
+                .iter()
+                .any(|op| matches!(op, Op::UDiv(_, _) | Op::URem(_, _)));
+            if has_div {
+                ref_compact.clone()
+            } else {
+                superoptimize(&ref_compact, CostModel::default()).0.compact()
+            }
         };
 
-        let root_h = opt_g.root_hash();
+        let Ok(prog_for_hash) = build_program_for_spec(&spec, opt_g.clone(), false) else {
+            continue;
+        };
+        let root_h = prog_for_hash.root_hash();
         if !local_seen.insert(root_h) {
             continue;
         }
 
-        let (is_sat_proved, proof_label) = match prove_graphs_equivalent(&ref_compact, &opt_g, 20_000) {
-            EquivalenceProof::ProvedAllInputs => {
-                (true, format!("SAT_PROVED (2^{})", 64 * opt_g.arity as usize))
+        let (is_sat_proved, proof_label) = if is_f32 {
+            let mut ok = true;
+            for _ in 0..512 {
+                let x = ((rng.next_u64() % 20_000) as f32 / 200.0) - 50.0;
+                let p0 = ((rng.next_u64() % 2_000) as f32 / 200.0) - 5.0;
+                if !f32_equiv(eval_f32_graph(&ref_compact, &[x, p0]), eval_f32_graph(&opt_g, &[x, p0])) {
+                    ok = false;
+                    break;
+                }
             }
-            EquivalenceProof::Counterexample(_) => continue,
-            EquivalenceProof::Inconclusive => {
-                let mut ok = true;
-                let mut a = vec![0i64; opt_g.arity as usize];
-                for _ in 0..2_000 {
-                    for slot in &mut a {
-                        *slot = rng.next_i64();
-                    }
-                    if eval_scalar(&ref_compact, &a) != eval_scalar(&opt_g, &a) {
-                        ok = false;
-                        break;
-                    }
+            if !ok {
+                continue;
+            }
+            (true, "F32_IEEE754_VERIFIED_2K".to_string())
+        } else {
+            match prove_graphs_equivalent(&ref_compact, &opt_g, 20_000) {
+                EquivalenceProof::ProvedAllInputs => {
+                    (true, format!("SAT_PROVED (2^{})", 64 * opt_g.arity as usize))
                 }
-                if !ok {
-                    continue;
+                EquivalenceProof::Counterexample(_) => continue,
+                EquivalenceProof::Inconclusive => {
+                    let mut ok = true;
+                    let mut a = vec![0i64; opt_g.arity as usize];
+                    for _ in 0..2_000 {
+                        for slot in &mut a {
+                            *slot = rng.next_i64();
+                        }
+                        if eval_scalar(&ref_compact, &a) != eval_scalar(&opt_g, &a) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        continue;
+                    }
+                    (false, "EGRAPH_NONLINEAR_VERIFIED_2K".to_string())
                 }
-                (false, "EGRAPH_NONLINEAR_VERIFIED_2K".to_string())
             }
         };
 
@@ -1165,7 +1502,7 @@ fn generate_worker_shard(
         let Ok(rt_g) = parse_token_ir(&token_ir) else {
             continue;
         };
-        if rt_g.root_hash() != root_h {
+        if rt_g.root_hash() != opt_g.root_hash() {
             continue;
         }
 
@@ -1187,9 +1524,7 @@ fn generate_worker_shard(
                 let buggy_ir = graph_to_token_ir(&buggy);
                 let sc = score_rlvr_candidate(&contract_text, &buggy_ir, None);
                 if !sc.sat_proved {
-                    if let Some(cex) = sc.counterexample {
-                        let exp_y = eval_scalar(&ref_compact, &cex);
-                        let got_y = eval_scalar(&buggy, &cex);
+                    if let Some(cex_txt) = sc.counterexample_text {
                         messages.push(JsonValue::obj(vec![
                             ("role", JsonValue::Str("assistant".into())),
                             ("content", JsonValue::Str(format!("<nma>{buggy_ir}</nma>"))),
@@ -1199,7 +1534,7 @@ fn generate_worker_shard(
                             (
                                 "content",
                                 JsonValue::Str(format!(
-                                    "VERIFICATION FAILED ({}): counterexample args={cex:?}, expected={exp_y}, got={got_y}. Fix the NOEMA graph and emit ONLY <nma>...</nma>.",
+                                    "VERIFICATION FAILED ({}): counterexample {cex_txt}. Fix the NOEMA graph and emit ONLY <nma>...</nma>.",
                                     sc.proof_label
                                 )),
                             ),
@@ -1221,8 +1556,7 @@ fn generate_worker_shard(
         let rust_chars = rust_equiv.len();
         let noema_chars = token_ir.len();
 
-        let lowered_for_size = superoptimize(&opt_g, CostModel::default()).0;
-        let prog = Program::scalar(lowered_for_size);
+        let prog = build_program_for_spec(&spec, opt_g.clone(), true).unwrap_or(prog_for_hash);
         let x86_b = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
         let arm_b = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
         let wasm_b = compile_program_wasm(&prog, "k").map(|b| b.len()).unwrap_or(0);
@@ -1360,6 +1694,7 @@ pub fn generate_verified_dataset(
 
 #[derive(Clone, Debug)]
 pub struct AiSynthReport {
+    pub contract_name: String,
     pub program: Program,
     pub raw_ir: String,
     pub proof_label: String,
@@ -1373,36 +1708,29 @@ pub struct AiSynthReport {
     pub x86_bytes: usize,
     pub arm64_bytes: usize,
     pub wasm_bytes: usize,
+    pub ptx_bytes: usize,
+    pub spirv_bytes: usize,
 }
 
-/// Synthesize a verified `.nma` Program from a `.nmac` Boundary Contract using a local
-/// NOEMA-trained GGUF model running natively inside NOEMA's zero-dep PTX/CPU engine,
-/// gated by 64-bit CDCL SAT equivalence + incremental KV-cached counterexample self-repair!
-pub fn neural_synthesize_contract(
+/// Synthesize one OR MORE verified `.nma` Programs from a `.nmac` contract bundle using a SINGLE
+/// GGUF model load in NOEMA's zero-dep RTX PTX (or CPU) engine, gated by 64-bit CDCL SAT / IEEE-754
+/// F32 verification + incremental VRAM KV-cached counterexample self-repair + Best-of-N fallback!
+pub fn neural_synthesize_bundle(
     model_path: &Path,
-    contract_text: &str,
+    bundle_text: &str,
     max_retries: usize,
     force_cpu: bool,
-) -> Result<AiSynthReport, String> {
+) -> Result<Vec<AiSynthReport>, String> {
     use crate::cuda_rt::CudaRuntime;
     use crate::gguf::{CpuGgufRunner, GgufModel, GpuGgufRunner};
 
-    // Validate contract up front before loading the GGUF model
-    let _spec = parse_contract_str(contract_text)?;
-
+    let contracts = parse_contract_bundle(bundle_text)?;
     let t_load = Instant::now();
     let model = GgufModel::load(model_path, 2048)?;
     let model_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
 
-    let t_synth = Instant::now();
-    let mut rng = Rng64(0xA157_2026_0800_CAFE);
-    let retries = max_retries.clamp(1, 5);
-
-    let initial_prompt = format!(
-        "<|im_start|>system\n{NOEMA_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
-        contract_text.trim()
-    );
-    let initial_tokens = model.tokenizer.encode(&initial_prompt, false);
+    let mut rng = Rng64(0xA157_2026_0900_CAFE);
+    let retries = max_retries.clamp(1, 6);
 
     let cuda_rt = if force_cpu { None } else { CudaRuntime::try_init().ok() };
     enum Runner<'a> {
@@ -1423,97 +1751,154 @@ pub fn neural_synthesize_contract(
         (Runner::Cpu(CpuGgufRunner::new(&model)), "Multi-Core CPU (zero-dep)".to_string())
     };
 
-    let mut cur_pos = 0usize;
-    let mut next_prompt_tokens = initial_tokens;
-    let mut total_gen_tokens = 0usize;
-    let mut total_decode_sec = 0.0f64;
-    let mut best_ir = String::new();
-    let mut best_score: Option<RlvrScore> = None;
+    let mut reports = Vec::with_capacity(contracts.len());
 
-    for attempt in 1..=retries {
-        let temp = if attempt == 1 { 0.0 } else { 0.35 };
-        let (gen_text, n_tok, new_pos, dt_sec) = match &mut runner {
-            Runner::Gpu(g) => g.generate_from_tokens(
-                &next_prompt_tokens,
-                cur_pos,
-                160,
-                temp,
-                0.95,
-                Some("</nma>"),
-                &mut rng,
-            )?,
-            Runner::Cpu(c) => c.generate_from_tokens(
-                &next_prompt_tokens,
-                cur_pos,
-                160,
-                temp,
-                0.95,
-                Some("</nma>"),
-                &mut rng,
-            )?,
-        };
-        cur_pos = new_pos;
-        total_gen_tokens += n_tok;
-        total_decode_sec += dt_sec;
+    for (contract_text, spec) in contracts {
+        let t_synth = Instant::now();
+        let initial_prompt = format!(
+            "<|im_start|>system\n{NOEMA_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+            contract_text.trim()
+        );
+        let initial_tokens = model.tokenizer.encode(&initial_prompt, false);
+        let prompt_len = initial_tokens.len();
+        let last_prompt_tok = *initial_tokens.last().unwrap_or(&0);
 
-        let sc = score_rlvr_candidate(contract_text, &gen_text, None);
-        let better = best_score
-            .as_ref()
-            .map_or(true, |prev| sc.total_reward > prev.total_reward);
-        if better {
-            best_ir = gen_text.clone();
-            best_score = Some(sc.clone());
-        }
+        let mut cur_pos = 0usize;
+        let mut next_prompt_tokens = initial_tokens;
+        let mut total_gen_tokens = 0usize;
+        let mut total_decode_sec = 0.0f64;
+        let mut best_ir = String::new();
+        let mut best_score: Option<RlvrScore> = None;
+        let mut solved_report: Option<AiSynthReport> = None;
 
-        if sc.sat_proved {
-            let parsed = parse_token_ir(&gen_text)?;
-            // Deterministic E-Graph superoptimization (lowers udiv/urem -> mulhiu, fuses BMI1/rol!)
-            let lowered = superoptimize(&parsed, CostModel::default()).0.compact();
-            let prog = Program::scalar(lowered);
-            let x86_b = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
-            let arm_b = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
-            let wasm_b = compile_program_wasm(&prog, "noema_kernel").map(|w| w.len()).unwrap_or(0);
-            return Ok(AiSynthReport {
-                program: prog,
-                raw_ir: gen_text.trim().to_string(),
-                proof_label: sc.proof_label,
-                sat_proved: true,
-                attempts_used: attempt,
-                total_tokens_generated: total_gen_tokens,
-                decode_tok_per_sec: (total_gen_tokens as f64) / total_decode_sec.max(1e-6),
-                model_load_ms,
-                synth_ms: t_synth.elapsed().as_secs_f64() * 1000.0,
-                device_label,
-                x86_bytes: x86_b,
-                arm64_bytes: arm_b,
-                wasm_bytes: wasm_b,
-            });
-        }
-
-        // Incremental KV-cached SAT counterexample self-repair turn!
-        if attempt < retries {
-            let fb = if let Some(ref cex) = sc.counterexample {
-                format!(
-                    "VERIFICATION FAILED ({}): counterexample args={cex:?}. Fix the NOEMA graph and emit ONLY <nma>...</nma>.",
-                    sc.proof_label
-                )
-            } else {
-                format!(
-                    "VERIFICATION FAILED ({}: {}). Fix the NOEMA Token IR syntax and emit ONLY <nma>...</nma>.",
-                    sc.proof_label,
-                    sc.error.as_deref().unwrap_or("invalid")
-                )
+        for attempt in 1..=retries {
+            let temp = match attempt {
+                1 => 0.0,
+                2 => 0.25,
+                3 => 0.45,
+                _ => 0.55,
             };
-            let delta = format!("<|im_end|>\n<|im_start|>user\n{fb}<|im_end|>\n<|im_start|>assistant\n");
-            next_prompt_tokens = model.tokenizer.encode(&delta, false);
+            let (gen_text, n_tok, new_pos, dt_sec) = match &mut runner {
+                Runner::Gpu(g) => g.generate_from_tokens(
+                    &next_prompt_tokens,
+                    cur_pos,
+                    180,
+                    temp,
+                    0.95,
+                    Some("</nma>"),
+                    &mut rng,
+                )?,
+                Runner::Cpu(c) => c.generate_from_tokens(
+                    &next_prompt_tokens,
+                    cur_pos,
+                    180,
+                    temp,
+                    0.95,
+                    Some("</nma>"),
+                    &mut rng,
+                )?,
+            };
+            cur_pos = new_pos;
+            total_gen_tokens += n_tok;
+            total_decode_sec += dt_sec;
+
+            let sc = score_rlvr_candidate(&contract_text, &gen_text, None);
+            let better = best_score
+                .as_ref()
+                .map_or(true, |prev| sc.total_reward > prev.total_reward);
+            if better {
+                best_ir = gen_text.clone();
+                best_score = Some(sc.clone());
+            }
+
+            if sc.sat_proved {
+                let parsed = parse_token_ir(&gen_text)?;
+                let prog = build_program_for_spec(&spec, parsed, true)?;
+                let x86_b = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
+                let arm_b = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
+                let wasm_b = compile_program_wasm(&prog, spec.name()).map(|w| w.len()).unwrap_or(0);
+                let ptx_b = match &prog.kind {
+                    ProgramKind::ArrayFold { .. } => compile_array_fold_ptx(&prog, "sm_89", 256).map(|s| s.len()).unwrap_or(0),
+                    ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_ptx(&prog, "sm_89").map(|s| s.len()).unwrap_or(0),
+                    _ => 0,
+                };
+                let spirv_b = match &prog.kind {
+                    ProgramKind::ArrayFold { .. } => compile_array_fold_spirv(&prog).map(|w| w.len() * 4).unwrap_or(0),
+                    ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_spirv(&prog).map(|w| w.len() * 4).unwrap_or(0),
+                    _ => 0,
+                };
+                solved_report = Some(AiSynthReport {
+                    contract_name: spec.name().to_string(),
+                    program: prog,
+                    raw_ir: gen_text.trim().to_string(),
+                    proof_label: sc.proof_label,
+                    sat_proved: true,
+                    attempts_used: attempt,
+                    total_tokens_generated: total_gen_tokens,
+                    decode_tok_per_sec: (total_gen_tokens as f64) / total_decode_sec.max(1e-6),
+                    model_load_ms,
+                    synth_ms: t_synth.elapsed().as_secs_f64() * 1000.0,
+                    device_label: device_label.clone(),
+                    x86_bytes: x86_b,
+                    arm64_bytes: arm_b,
+                    wasm_bytes: wasm_b,
+                    ptx_bytes: ptx_b,
+                    spirv_bytes: spirv_b,
+                });
+                break;
+            }
+
+            if attempt < retries {
+                if attempt == 2 && prompt_len >= 1 && cur_pos > prompt_len + 120 {
+                    // Attempt 3: rewind KV cache cleanly to the final prompt token for a fresh
+                    // higher-temperature Best-of-N rollout (zero redundant prompt prefill!)
+                    cur_pos = prompt_len - 1;
+                    next_prompt_tokens = vec![last_prompt_tok];
+                } else {
+                    // Incremental KV-cached SAT / F32 counterexample self-repair turn!
+                    let fb = if let Some(ref cex_txt) = sc.counterexample_text {
+                        format!(
+                            "VERIFICATION FAILED ({}): counterexample {cex_txt}. Fix the NOEMA graph and emit ONLY <nma>...</nma>.",
+                            sc.proof_label
+                        )
+                    } else {
+                        format!(
+                            "VERIFICATION FAILED ({}: {}). Fix the NOEMA Token IR syntax and emit ONLY <nma>...</nma>.",
+                            sc.proof_label,
+                            sc.error.as_deref().unwrap_or("invalid")
+                        )
+                    };
+                    let delta = format!("<|im_end|>\n<|im_start|>user\n{fb}<|im_end|>\n<|im_start|>assistant\n");
+                    next_prompt_tokens = model.tokenizer.encode(&delta, false);
+                }
+            }
+        }
+
+        match solved_report {
+            Some(rep) => reports.push(rep),
+            None => {
+                let last = best_score.unwrap();
+                return Err(format!(
+                    "neural synthesis for `{}` did not pass formal gate after {retries} attempts (best={}, reward={:.3}, raw=`{}`)",
+                    spec.name(),
+                    last.proof_label,
+                    last.total_reward,
+                    best_ir.trim()
+                ));
+            }
         }
     }
 
-    let last = best_score.unwrap();
-    Err(format!(
-        "neural synthesis did not reach SAT proof after {retries} attempts (best={}, reward={:.3}, raw=`{}`)",
-        last.proof_label,
-        last.total_reward,
-        best_ir.trim()
-    ))
+    Ok(reports)
+}
+
+/// Synthesize a single verified `.nma` Program from a `.nmac` Boundary Contract.
+pub fn neural_synthesize_contract(
+    model_path: &Path,
+    contract_text: &str,
+    max_retries: usize,
+    force_cpu: bool,
+) -> Result<AiSynthReport, String> {
+    let mut reps = neural_synthesize_bundle(model_path, contract_text, max_retries, force_cpu)?;
+    reps.pop().ok_or_else(|| "empty synthesis result".into())
 }

@@ -908,14 +908,43 @@ fn cmd_arm64(nma_path: &str, out_obj: Option<&str>, macho: bool) -> Result<(), S
     Ok(())
 }
 
-fn cmd_ai_synth(
-    contract_arg: &str,
-    model_path: &str,
-    out_nma: &str,
-    out_wasm: Option<&str>,
+struct AiSynthCliOpts<'a> {
+    out_nma: Option<&'a str>,
+    out_module: Option<&'a str>,
+    out_build: Option<&'a str>,
+    out_arm64: Option<&'a str>,
+    arm64_macho: bool,
+    out_ptx: Option<&'a str>,
+    out_spirv: Option<&'a str>,
+    out_wasm: Option<&'a str>,
     max_retries: usize,
     force_cpu: bool,
-) -> Result<(), String> {
+}
+
+fn ensure_parent_dir(p: &str) {
+    if let Some(parent) = Path::new(p).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+}
+
+fn target_path_for(base: &str, name: &str, multi: bool, ext: &str) -> String {
+    if !multi {
+        return base.to_string();
+    }
+    let p = Path::new(base);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("out");
+    let parent = p.parent().unwrap_or_else(|| Path::new(""));
+    let fname = format!("{stem}_{name}.{ext}");
+    if parent.as_os_str().is_empty() {
+        fname
+    } else {
+        parent.join(fname).display().to_string()
+    }
+}
+
+fn cmd_ai_synth(contract_arg: &str, model_path: &str, opts: AiSynthCliOpts<'_>) -> Result<(), String> {
     let contract_text = if Path::new(contract_arg).exists() {
         fs::read_to_string(contract_arg)
             .map_err(|e| format!("failed reading contract '{contract_arg}': {e}"))?
@@ -923,44 +952,137 @@ fn cmd_ai_synth(
         contract_arg.to_string()
     };
 
-    let rep = noema::ai_train::neural_synthesize_contract(
+    let reports = noema::ai_train::neural_synthesize_bundle(
         Path::new(model_path),
         &contract_text,
-        max_retries,
-        force_cpu,
+        opts.max_retries,
+        opts.force_cpu,
     )?;
-    let bytes = encode_program(&rep.program);
-    if let Some(parent) = Path::new(out_nma).parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = fs::create_dir_all(parent);
-        }
-    }
-    fs::write(out_nma, &bytes).map_err(|e| format!("failed writing '{out_nma}': {e}"))?;
+    let multi = reports.len() > 1;
 
     println!("================================================================================");
-    println!("  NOEMA v0.8 — Self-Hosting Neural-Symbolic Compiler (`noema ai-synth`)");
+    println!("  NOEMA v0.9 — Universal Self-Hosting Neural-Symbolic Compiler (`noema ai-synth`)");
     println!("================================================================================");
     println!("  Model        : {model_path}");
-    println!("  Device       : {}", rep.device_label);
-    println!("  Neural IR    : {}", rep.raw_ir);
-    println!("  Formal Gate  : {} (attempts={}/{max_retries})", rep.proof_label, rep.attempts_used);
-    println!("  Performance  : load={:.1} ms | synth+SAT={:.1} ms | {} toks @ {:.1} tok/s",
-        rep.model_load_ms, rep.synth_ms, rep.total_tokens_generated, rep.decode_tok_per_sec);
-    println!("  Binary .nma  : `{out_nma}` ({} bytes, {} nodes, Merkle={})",
-        bytes.len(), rep.program.graph.nodes.len(), rep.program.root_hash());
-    println!("  Native Sizes : x86-64={} B | ARM64={} B | WebAssembly 1.0={} B",
-        rep.x86_bytes, rep.arm64_bytes, rep.wasm_bytes);
+    println!("  Device       : {} | load={:.1} ms | contracts={}",
+        reports[0].device_label, reports[0].model_load_ms, reports.len());
 
-    if let Some(wp) = out_wasm {
-        let wasm = noema::wasm::compile_program_wasm(&rep.program, "noema_ai_fn")?;
-        if let Some(parent) = Path::new(wp).parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
+    let mut module = noema::module::NoemaModule::new();
+    let mut aot_kernels: Vec<ExportedKernel> = Vec::new();
+
+    for rep in &reports {
+        let bytes = encode_program(&rep.program);
+        let root = module.insert(Some(&rep.contract_name), rep.program.clone())?;
+
+        println!("--------------------------------------------------------------------------------");
+        println!("  Contract     : `{}` ({:?})", rep.contract_name, rep.program.kind);
+        println!("  Neural IR    : {}", rep.raw_ir);
+        println!("  Formal Gate  : {} (attempts={}/{})", rep.proof_label, rep.attempts_used, opts.max_retries);
+        println!("  Performance  : synth+verify={:.1} ms | {} toks @ {:.1} tok/s",
+            rep.synth_ms, rep.total_tokens_generated, rep.decode_tok_per_sec);
+        println!("  Merkle Root  : {} ({} bytes .nma, {} nodes)",
+            root, bytes.len(), rep.program.graph.nodes.len());
+        println!("  Native Sizes : x86-64={} B | ARM64={} B | Wasm={} B | PTX={} B | SPIR-V={} B",
+            rep.x86_bytes, rep.arm64_bytes, rep.wasm_bytes, rep.ptx_bytes, rep.spirv_bytes);
+
+        if let Some(nma_base) = opts.out_nma {
+            let dst = target_path_for(nma_base, &rep.contract_name, multi, "nma");
+            ensure_parent_dir(&dst);
+            fs::write(&dst, &bytes).map_err(|e| format!("failed writing '{dst}': {e}"))?;
+            println!("  Binary .nma  : `{dst}` ({} bytes)", bytes.len());
+        }
+
+        if let Some(wp) = opts.out_wasm {
+            match noema::wasm::compile_program_wasm(&rep.program, &rep.contract_name) {
+                Ok(wasm) => {
+                    let dst = target_path_for(wp, &rep.contract_name, multi, "wasm");
+                    ensure_parent_dir(&dst);
+                    fs::write(&dst, &wasm).map_err(|e| format!("failed writing '{dst}': {e}"))?;
+                    println!("  WebAssembly  : `{dst}` ({} bytes, export=`{}`)", wasm.len(), rep.contract_name);
+                }
+                Err(e) => println!("  WebAssembly  : skipped for `{}` ({e})", rep.contract_name),
             }
         }
-        fs::write(wp, &wasm).map_err(|e| format!("failed writing '{wp}': {e}"))?;
-        println!("  WebAssembly  : `{wp}` ({} bytes, export=`noema_ai_fn`)", wasm.len());
+
+        if let Some(ap) = opts.out_arm64 {
+            let sym = format!("noema_{}", rep.contract_name);
+            let obj_res = if opts.arm64_macho {
+                emit_arm64_macho_obj(&sym, &rep.program)
+            } else {
+                emit_arm64_elf64_obj(&sym, &rep.program)
+            };
+            match obj_res {
+                Ok(obj) => {
+                    let dst = target_path_for(ap, &rep.contract_name, multi, "o");
+                    ensure_parent_dir(&dst);
+                    fs::write(&dst, &obj).map_err(|e| format!("failed writing '{dst}': {e}"))?;
+                    println!("  ARM64 Obj    : `{dst}` ({} bytes, symbol=`{sym}`)", obj.len());
+                }
+                Err(e) => println!("  ARM64 Obj    : skipped for `{}` ({e})", rep.contract_name),
+            }
+        }
+
+        if let Some(pp) = opts.out_ptx {
+            let ptx_res = match &rep.program.kind {
+                ir::ProgramKind::ArrayFold { .. } => compile_array_fold_ptx(&rep.program, "sm_89", 256),
+                ir::ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_ptx(&rep.program, "sm_89"),
+                _ => Err("PTX GPU kernel applies to vector contracts (array_fold / array_map_f32)".into()),
+            };
+            match ptx_res {
+                Ok(ptx) => {
+                    let dst = target_path_for(pp, &rep.contract_name, multi, "ptx");
+                    ensure_parent_dir(&dst);
+                    fs::write(&dst, ptx.as_bytes()).map_err(|e| format!("failed writing '{dst}': {e}"))?;
+                    println!("  CUDA PTX     : `{dst}` ({} bytes, sm_89)", ptx.len());
+                }
+                Err(e) if !multi => println!("  CUDA PTX     : skipped ({e})"),
+                Err(_) => {}
+            }
+        }
+
+        if let Some(sp) = opts.out_spirv {
+            let spv_res = match &rep.program.kind {
+                ir::ProgramKind::ArrayFold { .. } => compile_array_fold_spirv(&rep.program),
+                ir::ProgramKind::ArrayMapF32 { .. } => compile_array_map_f32_spirv(&rep.program),
+                _ => Err("SPIR-V compute shader applies to vector contracts (array_fold / array_map_f32)".into()),
+            };
+            match spv_res {
+                Ok(words) => {
+                    let spv_bytes = spirv_words_to_bytes(&words);
+                    let dst = target_path_for(sp, &rep.contract_name, multi, "spv");
+                    ensure_parent_dir(&dst);
+                    fs::write(&dst, &spv_bytes).map_err(|e| format!("failed writing '{dst}': {e}"))?;
+                    println!("  Vulkan SPIRV : `{dst}` ({} bytes, {} words)", spv_bytes.len(), words.len());
+                }
+                Err(e) if !multi => println!("  Vulkan SPIRV : skipped ({e})"),
+                Err(_) => {}
+            }
+        }
+
+        if opts.out_build.is_some() {
+            let sym = format!("noema_{}", rep.contract_name);
+            aot_kernels.push(ExportedKernel::from_program(sym, &rep.program)?);
+        }
     }
+
+    if let Some(mod_path) = opts.out_module {
+        let mb = module.encode_bundle();
+        ensure_parent_dir(mod_path);
+        fs::write(mod_path, &mb).map_err(|e| format!("failed writing '{mod_path}': {e}"))?;
+        println!("--------------------------------------------------------------------------------");
+        println!("  Merkle .nmam : `{mod_path}` ({} bytes, {} verified exports)", mb.len(), module.exports.len());
+    }
+
+    if let Some(build_prefix) = opts.out_build {
+        let p = Path::new(build_prefix);
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("noema_ai_lib");
+        let aot = write_aot_bundle(dir, base, &aot_kernels)?;
+        println!("--------------------------------------------------------------------------------");
+        println!("  Native AOT   : DLL=`{}` ({} B) | ELF64=`{}` | Header=`{}` | Python=`{}`",
+            aot.dll_path, aot.dll_bytes, aot.elf_path, aot.header_path, aot.py_path);
+    }
+
     Ok(())
 }
 
@@ -1126,6 +1248,9 @@ fn cmd_synth(contract_path: &str, out_path: &str) -> Result<(), String> {
             let ev = evolve_array_kernel(name, &seed, &sample, 0, 1000);
             println!("  [KERNEL EVOLVED] {:.2} -> {:.2} cyc/el | verified={}", ev.naive_cycles_per_elem, ev.best_cycles_per_elem, ev.verified);
             ev.best_program
+        }
+        ContractSpec::ArrayMapF32 { .. } | ContractSpec::ArrayFilter { .. } => {
+            spec.to_seed_program().ok_or("failed building vector/filter program")?
         }
         ContractSpec::ByteScan { mode, .. } => {
             let buf = make_synthetic_json(65_536);
@@ -1331,48 +1456,58 @@ fn main() {
         Some("ai-synth") => match args.get(2) {
             Some(contract_arg) => {
                 let mut model_path: Option<String> = None;
-                let mut out_nma = "artifacts/ai_synth.nma".to_string();
+                let mut out_nma: Option<String> = None;
+                let mut out_module: Option<String> = None;
+                let mut out_build: Option<String> = None;
+                let mut out_arm64: Option<String> = None;
+                let mut arm64_macho = false;
+                let mut out_ptx: Option<String> = None;
+                let mut out_spirv: Option<String> = None;
                 let mut out_wasm: Option<String> = None;
-                let mut retries = 3usize;
+                let mut retries = 4usize;
                 let mut force_cpu = false;
                 let mut i = 3;
                 while i < args.len() {
                     match args[i].as_str() {
-                        "--model" | "-m" => {
-                            i += 1;
-                            if let Some(v) = args.get(i) {
-                                model_path = Some(v.clone());
-                            }
-                        }
-                        "-o" | "--out" => {
-                            i += 1;
-                            if let Some(v) = args.get(i) {
-                                out_nma = v.clone();
-                            }
-                        }
-                        "--wasm" => {
-                            i += 1;
-                            if let Some(v) = args.get(i) {
-                                out_wasm = Some(v.clone());
-                            }
-                        }
-                        "--retries" => {
-                            i += 1;
-                            if let Some(v) = args.get(i) {
-                                retries = v.parse().unwrap_or(3);
-                            }
-                        }
+                        "--model" | "-m" => { i += 1; if let Some(v) = args.get(i) { model_path = Some(v.clone()); } }
+                        "-o" | "--out" => { i += 1; if let Some(v) = args.get(i) { out_nma = Some(v.clone()); } }
+                        "--module" => { i += 1; if let Some(v) = args.get(i) { out_module = Some(v.clone()); } }
+                        "--build" => { i += 1; if let Some(v) = args.get(i) { out_build = Some(v.clone()); } }
+                        "--arm64" => { i += 1; if let Some(v) = args.get(i) { out_arm64 = Some(v.clone()); } }
+                        "--macho" => arm64_macho = true,
+                        "--ptx" => { i += 1; if let Some(v) = args.get(i) { out_ptx = Some(v.clone()); } }
+                        "--spirv" => { i += 1; if let Some(v) = args.get(i) { out_spirv = Some(v.clone()); } }
+                        "--wasm" => { i += 1; if let Some(v) = args.get(i) { out_wasm = Some(v.clone()); } }
+                        "--retries" => { i += 1; if let Some(v) = args.get(i) { retries = v.parse().unwrap_or(4); } }
                         "--cpu" => force_cpu = true,
                         _ => {}
                     }
                     i += 1;
                 }
+                if out_nma.is_none() && out_module.is_none() && out_build.is_none() {
+                    out_nma = Some("artifacts/ai_synth.nma".to_string());
+                }
                 match model_path {
-                    Some(mp) => cmd_ai_synth(contract_arg, &mp, &out_nma, out_wasm.as_deref(), retries, force_cpu),
-                    None => Err("Usage: noema ai-synth <contract.nmac> --model <noema-qwen.gguf> [-o out.nma] [--wasm out.wasm] [--retries 3] [--cpu]".into()),
+                    Some(mp) => cmd_ai_synth(
+                        contract_arg,
+                        &mp,
+                        AiSynthCliOpts {
+                            out_nma: out_nma.as_deref(),
+                            out_module: out_module.as_deref(),
+                            out_build: out_build.as_deref(),
+                            out_arm64: out_arm64.as_deref(),
+                            arm64_macho,
+                            out_ptx: out_ptx.as_deref(),
+                            out_spirv: out_spirv.as_deref(),
+                            out_wasm: out_wasm.as_deref(),
+                            max_retries: retries,
+                            force_cpu,
+                        },
+                    ),
+                    None => Err("Usage: noema ai-synth <contract_or_bundle.nmac> --model <model.gguf> [-o out.nma] [--module out.nmam] [--build prefix] [--arm64 out.o] [--ptx out.ptx] [--spirv out.spv] [--wasm out.wasm] [--retries 4] [--cpu]".into()),
                 }
             }
-            None => Err("Usage: noema ai-synth <contract.nmac> --model <noema-qwen.gguf> [-o out.nma] [--wasm out.wasm]".into()),
+            None => Err("Usage: noema ai-synth <contract_or_bundle.nmac> --model <model.gguf> [-o out.nma] [--module out.nmam] [--build prefix] [--wasm out.wasm]".into()),
         },
         Some("compile-ir") => match args.get(2) {
             Some(ir_arg) => {
@@ -3313,6 +3448,85 @@ mod tests {
         assert_eq!(ids, vec![1, 15, 13, 12, 10, 2]);
         assert!(tok.is_stop_token(2));
         assert!(tok.is_stop_token(0));
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_v09_f32_filter_bundle_and_8_family_dataset_gen() {
+        use noema::ai_train::{
+            build_program_for_spec, generate_verified_dataset, score_rlvr_candidate,
+        };
+        use noema::contract_dsl::parse_contract_bundle;
+        use noema::module::NoemaModule;
+
+        let bundle_src = "\
+contract blend_k
+kind scalar(3)
+spec (a & ~c) | (b & c)
+verify sat
+
+contract fold_k
+kind array_fold(add)
+spec select(x > p0, x + p1, 0)
+verify sat
+
+contract filt_k
+kind array_filter
+spec (x > p0) & ((x & 1) != 0)
+verify sat
+
+contract relu_fma_k
+kind array_map_f32
+spec relu(fma(x, p0, 1.5))
+verify f32
+";
+        let parsed = parse_contract_bundle(bundle_src).unwrap();
+        assert_eq!(parsed.len(), 4);
+
+        // 1. Score F32 array_map_f32 (exact FMA, unfused fmul+fadd, wrong constant, and type-mismatch safety!)
+        let f32_contract = &parsed[3].0;
+        let ok_fma = score_rlvr_candidate(f32_contract, "<nma>a2; v0; v1; fc 1.5; ffma 0 1 2; fc 0; fmax 3 4</nma>", None);
+        assert!(ok_fma.sat_proved, "expected F32_IEEE754_VERIFIED_2K, got {ok_fma:?}");
+        assert_eq!(ok_fma.proof_label, "F32_IEEE754_VERIFIED_2K");
+        assert!(ok_fma.x86_bytes > 0 && ok_fma.arm64_bytes > 0 && ok_fma.wasm_bytes > 0);
+
+        let bad_type = score_rlvr_candidate(f32_contract, "<nma>a2; v0; v1; add 0 1</nma>", None);
+        assert!(!bad_type.sat_proved);
+        assert_eq!(bad_type.proof_label, "TYPE_MISMATCH_F32");
+
+        let bad_val = score_rlvr_candidate(f32_contract, "<nma>a2; v0; v1; fc 2.5; ffma 0 1 2; fc 0; fmax 3 4</nma>", None);
+        assert!(!bad_val.sat_proved);
+        assert!(bad_val.counterexample_text.is_some());
+
+        // 2. Score array_filter with 64-bit CDCL SAT proof!
+        let filt_contract = &parsed[2].0;
+        let filt_sc = score_rlvr_candidate(filt_contract, "<nma>a2; v0; v1; lts 1 0; c 1; and 0 3; c 0; ne 4 5; and 2 6</nma>", None);
+        assert!(filt_sc.sat_proved, "expected SAT_PROVED on array_filter, got {filt_sc:?}");
+
+        // 3. Build multi-kernel Merkle .nmam module + multi-export native PE32+ DLL/ELF64/C/Python bundle!
+        let mut module = NoemaModule::new();
+        let mut kernels = Vec::new();
+        for (_, spec) in &parsed {
+            let seed = match spec {
+                ContractSpec::ScalarExpr { ref_graph, .. } => build_program_for_spec(spec, ref_graph.clone(), true).unwrap(),
+                _ => spec.to_seed_program().unwrap(),
+            };
+            module.insert(Some(spec.name()), seed.clone()).unwrap();
+            kernels.push(ExportedKernel::from_program(format!("noema_{}", spec.name()), &seed).unwrap());
+        }
+        let mod_bytes = module.encode_bundle();
+        let decoded_mod = NoemaModule::decode_bundle(&mod_bytes).unwrap();
+        assert_eq!(decoded_mod.exports.len(), 4);
+        let dll = emit_windows_pe_dll("noema_v09_test.dll", &kernels).unwrap();
+        assert_eq!(&dll[0..2], b"MZ");
+
+        // 4. Verify 8-family dataset-gen emits array_fold_filter & array_map_f32_simd rows cleanly!
+        let tmp = std::env::temp_dir().join("noema_v09_dataset_test.jsonl");
+        let stats = generate_verified_dataset(&tmp, 64, 0x2026_0900).unwrap();
+        assert_eq!(stats.total_written, 64);
+        let text = fs::read_to_string(&tmp).unwrap();
+        assert!(text.contains("array_fold_filter"));
+        assert!(text.contains("array_map_f32_simd"));
         let _ = fs::remove_file(&tmp);
     }
 }

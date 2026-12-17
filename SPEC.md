@@ -80,10 +80,12 @@ spec (a & ~c) | (b & c)
 verify sat
 ```
 
-Supported kinds:
+Supported kinds (single contract or multi-contract `.nmac` bundle):
 - `scalar(N)` with `spec <expr>` or `examples` table
 - `sort(N)` (verified via Knuth's Zero-One Principle)
 - `array_fold(<add|xor|min|max|or|and>, init=<v>)` with `spec <expr>`
+- `array_map_f32` with IEEE-754 `f32` `spec <expr>` (float literals + `fma`, `relu`, `fclamp`/`clamp`, `fmin`, `fmax`, `fabs`, `fneg`, `fsqrt`)
+- `array_filter` with branchless predicate `spec <expr>` (statically memory-safe stream compaction)
 - `array_scan` with `spec <expr>`
 - `byte_scan(<is_ascii|count_byte|count_json>)`
 - `dot_i8`
@@ -127,5 +129,5 @@ Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution 
 - **Bijective `NoemaTokenIR` (`<nma>...</nma>`):** Compact 0-indexed SSA serialization (`a<arity>; v0; ...; <op> <idx...>`) that round-trips losslessly to exact `.nma` 128-bit Merkle root hashes without syntax overhead or variable names.
 - **Persistent Batch RLVR Protocol (`noema score-batch`):** Accepts newline-delimited JSON objects or JSON arrays (`[{"contract":"...","candidate":"...","bounds":[[lo,hi]]}]`), evaluates all rollouts in parallel across host CPU cores via `std::thread::scope`, and emits structured JSON rewards combining parse validity (`+0.10`), continuous 64-vector fuzz accuracy (`+0.30`), 64-bit CDCL SAT proof (`+1.00`), SAT `NoSignedOverflow` domain safety (`+0.15`), native x86-64/ARM64/Wasm code-size efficiency (`+0.35`), and exact 64-bit failing counterexamples.
 - **9th & 10th MCP Tools (`noema_score_rlvr`, `noema_ai_synth`):** Exposes both the parallel RLVR/GRPO SAT+hardware reward scorer and the zero-Python self-hosting neural-symbolic GGUF synthesizer live to any MCP-connected AI agent.
-- **Self-Hosting Neural-Symbolic Synthesis (`noema ai-synth`, v0.8):** Loads a NOEMA-trained Qwen2/Llama GGUF v3 model directly into VRAM via NOEMA's zero-dep PTX kernels (supporting ChatML special tokens, Qwen2 single-digit BPE splitting, Q/K/V biases, NeoX RoPE, and prefill-only KV-cache updates), generates `<nma>...</nma>`, runs 64-bit CDCL SAT equivalence with incremental KV-cached counterexample self-repair, applies deterministic E-Graph lowering (`udiv -> mulhiu`, `rol`, `andn`), and compiles straight to `.nma` / `.wasm` / native bare metal.
+- **Universal Self-Hosting Neural-Symbolic Synthesis (`noema ai-synth`, v0.8 → v0.9):** Loads a NOEMA-trained Qwen2/Llama GGUF v3 model **once** into VRAM via NOEMA's zero-dep PTX kernels (ChatML special tokens, Qwen2 single-digit BPE, Q/K/V biases, NeoX RoPE, prefill-only KV-cache updates), synthesizes single contracts or multi-contract `.nmac` bundles across `scalar`, `array_fold`, `array_filter`, and `array_map_f32`, verifies via 64-bit CDCL SAT or IEEE-754 F32 differential gating with incremental KV-cached counterexample self-repair & Best-of-N fallback, applies deterministic E-Graph / FMA lowering, and emits `.nma`, Merkle `.nmam` modules, zero-linker native AOT bundles (`.dll`/`.obj`/`.o`/`.h`/`.py`), ARM64 ELF64/Mach-O `.o`, NVIDIA PTX, Vulkan SPIR-V 1.0, and WebAssembly 1.0 `.wasm` in one pass.
 

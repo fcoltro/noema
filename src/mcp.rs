@@ -9,7 +9,8 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use crate::ai_train::{neural_synthesize_contract, score_rlvr_candidate};
+use crate::ai_train::{neural_synthesize_bundle, score_rlvr_candidate};
+use crate::aot::{ExportedKernel, write_aot_bundle};
 use crate::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
 use crate::autotune::run_gpu_autotuner;
 use crate::codec::{decode_program, encode_program};
@@ -24,6 +25,7 @@ use crate::gpu_ptx::{
 };
 use crate::gpu_synth::gpu_synthesize_contract;
 use crate::ir::{CombineOp, Graph, LoopSchedule, Op, Program, ProgramKind};
+use crate::module::NoemaModule;
 use crate::spirv::{
     compile_array_fold_spirv, compile_array_map_f32_spirv, compile_gemm_i8_spirv,
     spirv_words_to_bytes,
@@ -886,7 +888,7 @@ fn tool_ai_synth(args: &JsonValue) -> Result<String, String> {
     let contract_text = args
         .get("contract_text")
         .and_then(|v| v.as_str())
-        .ok_or("missing required 'contract_text' (.nmac contract)")?;
+        .ok_or("missing required 'contract_text' (.nmac contract or multi-contract bundle)")?;
     let model_path = args
         .get("model_path")
         .and_then(|v| v.as_str())
@@ -894,32 +896,69 @@ fn tool_ai_synth(args: &JsonValue) -> Result<String, String> {
     let max_retries = args
         .get("max_retries")
         .and_then(|v| v.as_i64())
-        .unwrap_or(3)
-        .clamp(1, 5) as usize;
-    let rep = neural_synthesize_contract(Path::new(model_path), contract_text, max_retries, false)?;
-    let bytes = encode_program(&rep.program);
-    Ok(format!(
-        "NOEMA Self-Hosting Neural-Symbolic Synthesis Succeeded\n\
-         - Device       : {}\n\
-         - Neural IR    : {}\n\
-         - Formal Proof : {} (attempts={}/{max_retries})\n\
-         - Merkle Hash  : {}\n\
-         - Performance  : synth+SAT={:.1} ms ({} toks @ {:.1} tok/s)\n\
-         - Native Sizes : x86-64={} B, ARM64={} B, Wasm={} B\n\
-         - .nma Hex     : {}",
-        rep.device_label,
-        rep.raw_ir,
-        rep.proof_label,
-        rep.attempts_used,
-        rep.program.root_hash().short_hex(),
-        rep.synth_ms,
-        rep.total_tokens_generated,
-        rep.decode_tok_per_sec,
-        rep.x86_bytes,
-        rep.arm64_bytes,
-        rep.wasm_bytes,
-        hex_encode(&bytes)
-    ))
+        .unwrap_or(4)
+        .clamp(1, 6) as usize;
+    let out_module = args.get("out_module").and_then(|v| v.as_str());
+    let out_build = args.get("out_build").and_then(|v| v.as_str());
+
+    let reports = neural_synthesize_bundle(Path::new(model_path), contract_text, max_retries, false)?;
+    let mut module = NoemaModule::new();
+    let mut aot_kernels: Vec<ExportedKernel> = Vec::new();
+    let mut out = format!(
+        "NOEMA Universal Self-Hosting Neural-Symbolic Synthesis Succeeded ({} kernel(s) on {})\n",
+        reports.len(),
+        reports[0].device_label
+    );
+
+    for rep in &reports {
+        let bytes = encode_program(&rep.program);
+        let root = module.insert(Some(&rep.contract_name), rep.program.clone())?;
+        if out_build.is_some() {
+            aot_kernels.push(ExportedKernel::from_program(format!("noema_{}", rep.contract_name), &rep.program)?);
+        }
+        out.push_str(&format!(
+            "- `{}` ({:?}) | Proof={} (attempts={}/{max_retries}) | Merkle={} | {:.1} ms ({} toks @ {:.1} tok/s)\n  IR: {}\n  Sizes: x86-64={} B, ARM64={} B, Wasm={} B, PTX={} B, SPIR-V={} B\n  .nma Hex: {}\n",
+            rep.contract_name,
+            rep.program.kind,
+            rep.proof_label,
+            rep.attempts_used,
+            root.short_hex(),
+            rep.synth_ms,
+            rep.total_tokens_generated,
+            rep.decode_tok_per_sec,
+            rep.raw_ir,
+            rep.x86_bytes,
+            rep.arm64_bytes,
+            rep.wasm_bytes,
+            rep.ptx_bytes,
+            rep.spirv_bytes,
+            hex_encode(&bytes)
+        ));
+    }
+
+    if let Some(mp) = out_module {
+        let mb = module.encode_bundle();
+        if let Some(parent) = Path::new(mp).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        fs::write(mp, &mb).map_err(|e| format!("failed writing '{mp}': {e}"))?;
+        out.push_str(&format!("Merkle Module (.nmam): `{mp}` ({} bytes, {} exports)\n", mb.len(), module.exports.len()));
+    }
+
+    if let Some(bp) = out_build {
+        let p = Path::new(bp);
+        let dir = p.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+        let base = p.file_name().and_then(|s| s.to_str()).unwrap_or("noema_ai_lib");
+        let aot = write_aot_bundle(dir, base, &aot_kernels)?;
+        out.push_str(&format!(
+            "Native AOT Bundle: DLL=`{}` ({} B), ELF64=`{}`, Header=`{}`, Python=`{}`\n",
+            aot.dll_path, aot.dll_bytes, aot.elf_path, aot.header_path, aot.py_path
+        ));
+    }
+
+    Ok(out.trim_end().to_string())
 }
 
 fn tool_definitions() -> JsonValue {
@@ -1176,9 +1215,11 @@ fn tool_definitions() -> JsonValue {
                     (
                         "properties",
                         JsonValue::obj(vec![
-                            ("contract_text", str_prop("Boundary contract (.nmac syntax)")),
+                            ("contract_text", str_prop("Boundary contract (.nmac syntax, single or multi-contract bundle; supports scalar, array_fold, array_filter, array_map_f32)")),
                             ("model_path", str_prop("Path to NOEMA-trained Qwen .gguf file")),
-                            ("max_retries", int_prop("Max SAT counterexample self-repair turns (1..5, default 3)")),
+                            ("max_retries", int_prop("Max SAT/F32 counterexample self-repair & Best-of-N turns (1..6, default 4)")),
+                            ("out_module", str_prop("Optional output path to emit a Merkle-linked .nmam module")),
+                            ("out_build", str_prop("Optional output path prefix to emit a zero-linker native AOT bundle (.dll/.obj/.o/.h/.py)")),
                         ]),
                     ),
                     (

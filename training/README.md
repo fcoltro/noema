@@ -48,35 +48,42 @@ PYTHONPATH=python python training/train_qwen_noema.py \
 
 ---
 
-## Verified Local PC Validation (`Qwen2.5-Coder-1.5B-Instruct` on RTX 4070 Ti 12 GB)
+## Verified Local PC Validation (`Qwen2.5-Coder-1.5B-Instruct` on RTX 4070 Ti 12 GB — `v0.9.0` Universal 8-Family)
 
-Evaluated on **50 strictly held-out unseen contracts** (0% Merkle hash overlap and 0% spec overlap with training/GRPO pools), native `bfloat16` LoRA (`r=32, alpha=64`, peak VRAM `5.24 GB`):
+Evaluated on **80 strictly held-out unseen contracts** (`10` per family across all 8 scalar & vector/F32 families; 0% Merkle hash overlap and 0% spec overlap with training/GRPO pools), native `bfloat16` LoRA (`r=32, alpha=64`, peak VRAM `5.43 GB`):
 
-| Stage | Valid IR | SAT Proved Pass@1 | SAT Proved Pass@2 (+1 CEX turn) | Mean Reward | Time |
+| Stage | Valid IR | Verified Pass@1 | Mean Fuzz Acc | Mean Reward | Time |
 |---|---:|---:|---:|---:|---:|
-| Baseline (Untrained) | `0.0%` | `0.0%` (`0/50`) | `0.0%` (`0/50`) | `0.000` | `26.6s` |
-| After 2-Epoch LoRA SFT (`3,500` rows) | `96.0%` | `72.0%` (`36/50`) | `74.0%` (`37/50`) | `1.157` | `955.9s` |
-| After 40-Step Online GRPO RLVR | `94.0%` | **`78.0%` (`39/50`)** | **`80.0%` (`40/50`)** | **`1.225`** | `143.0s` |
+| Baseline (Untrained) | `0.0%` (`0/80`) | `0.0%` (`0/80`) | `0.0%` | `0.000` | `36.7s` |
+| After 2-Epoch LoRA SFT (`4,800` 8-family rows) | `100.0%` (`80/80`) | `76.2%` (`61/80`) | `86.7%` | `1.232` | `1501.4s` |
+| After 50-Step Online GRPO RLVR | **`100.0%` (`80/80`)** | **`92.5%` (`74/80`)** | **`94.9%`** | **`1.447`** | `171.3s` |
 
-Per-family Pass@1 after GRPO: `bitwise_bmi: 9/9 (100%)`, `branchless_math: 7/7 (100%)`, `fused_pipeline: 7/7 (100%)`, `magic_div_opt: 9/10 (90%)`, `deep_compositional: 7/10 (70%)` (**`39/43 = 90.7%`** across structured families; depth-3 random `procedural_dag: 0/7` at 1.5B scale).
+Per-family unseen Pass@1 after Online GRPO (**6/8 families at `100%`**): `bitwise_bmi: 10/10`, `branchless_math: 10/10`, `magic_div_opt: 10/10` *(up from 5/10 before GRPO)*, `fused_pipeline: 10/10`, `array_fold_filter: 10/10`, `array_map_f32_simd: 10/10`, `procedural_dag: 8/10`, `deep_compositional: 6/10`.
 
 ---
 
-## 3. Export Trained LoRA to Standalone GGUF & Run Zero-Python `noema ai-synth`!
+## 3. Download Pretrained GGUF OR Export Your Own LoRA & Run Zero-Python `noema ai-synth`!
 
-Merge your trained LoRA adapter and quantize directly to GGUF v3 (zero `llama.cpp` required!):
+Download our publicly released **`noema-qwen-1.5b-v3-q4_0.gguf` (`945.0 MiB`)** directly from GitHub Releases:
+
+```bash
+gh release download v0.9.0 -R fcoltro/noema -p "noema-qwen-1.5b-v3-q4_0.gguf"
+
+# Synthesize a 4-kernel scalar + SIMD + filter + F32 bundle into .nmam + native DLL/ELF/H/PY + PTX + SPIR-V + Wasm (zero Python!)
+./target/release/noema ai-synth examples/ai_universal_bundle.nmac \
+  --model noema-qwen-1.5b-v3-q4_0.gguf \
+  --module artifacts/ai_bundle.nmam --build artifacts/ai_bundle_lib \
+  --ptx artifacts/ai.ptx --spirv artifacts/ai.spv --wasm artifacts/ai.wasm
+```
+
+Or merge and quantize your own trained LoRA adapter directly to GGUF v3 (zero `llama.cpp` required!):
 
 ```bash
 python training/export_noema_gguf.py \
   --base-model path/to/qwen25_coder_15b \
   --adapter artifacts/qwen15b_noema_grpo \
-  --out artifacts/noema-qwen-1.5b-q4_0.gguf \
+  --out artifacts/noema-qwen-1.5b-v3-q4_0.gguf \
   --quant q4_0
-
-# Run purely in zero-dependency Rust + RTX PTX (187 tok/s, 1.05 GB VRAM, zero Python!)
-./target/release/noema ai-synth examples/masked_blend.nmac \
-  --model artifacts/noema-qwen-1.5b-q4_0.gguf \
-  -o artifacts/ai_blend.nma --wasm artifacts/ai_blend.wasm
 ```
 
 ---

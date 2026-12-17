@@ -1,4 +1,4 @@
-# NOEMA v0.8
+# NOEMA v0.9
 
 [![CI](https://github.com/fcoltro/noema/actions/workflows/ci.yml/badge.svg)](https://github.com/fcoltro/noema/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -30,32 +30,31 @@ See [SPEC.md](SPEC.md) for the complete `.nma`, `.nmac`, `.nmam`, and `.nmap` fo
 
 ---
 
-## Real Results — Frontier 0 (v0.7): Live Local Qwen SFT + Online GRPO RLVR Proof on RTX 4070 Ti (`training/`)
+## Real Results — Frontier 0 (v0.7 → v0.9): Universal Self-Hosting Neural-Symbolic Compiler & RLVR Factory (`training/`)
 
-NOEMA serves as a zero-dependency **AlphaZero-style RLVR environment** so LLMs (`Qwen2.5-Coder-1.5B/3B` locally or `Qwen4-35B-A3B` on cloud GPUs) learn to emit compact, bijective `NoemaTokenIR` (`<nma>...</nma>`) verified across all $2^{64k}$ inputs:
+NOEMA serves as a zero-dependency **AlphaZero-style RLVR environment** and **self-hosting zero-Python neural-symbolic compiler** covering **ALL 4 kernel paradigms** (`scalar`, `array_fold` SIMD reductions, memory-safe `array_filter` stream compaction, and `array_map_f32` AVX2/FMA/NEON/PTX/SPIR-V/Wasm float vector kernels):
 
-- **Multi-Core Verified Dataset Generator (`noema dataset-gen -n 3500`, live Intel i7-12700K):**
-  - **3,500 Merkle-unique verified ChatML rows in `14.1s` → `249 verified examples/sec`** (`2,836` single-turn SFT + `664` genuine 3-turn **SAT Counterexample Self-Debugging** trajectories; `97.0%` full 64-bit CDCL SAT-proved up to $2^{256}$; **`1.51x` denser** than 1-line Rust; `7.1%` average E-Graph op reduction).
-- **Parallel Persistent RLVR / GRPO Scorer (`noema score-batch` + `python/noema/rlvr.py`):**
-  - **250 full 64-bit CDCL SAT + x86-64/ARM64/Wasm codegen rollouts in `2.48s` → `101 SAT-verified rollouts/sec`** (`250/250` proved) — zero verifier bottleneck during TRL `GRPOTrainer` / online RLVR runs!
-- **Live End-to-End Validation on NVIDIA GeForce RTX 4070 Ti (`Qwen/Qwen2.5-Coder-1.5B-Instruct`, native `bf16` LoRA `r=32`, peak VRAM `5.24 GB`, 50 strictly held-out unseen contracts with 0% Merkle & 0% spec overlap):**
+- **Multi-Core 8-Family Verified Dataset Generator (`noema dataset-gen -n 4800`, live Intel i7-12700K):**
+  - **4,800 Merkle-unique verified ChatML rows in `15.3s` → `314 verified examples/sec`** (`3,867` single-turn SFT + `933` genuine 3-turn **SAT/F32 Counterexample Self-Debugging** trajectories across all 8 families; **`1.68x` denser** than 1-line Rust; `101 full 64-bit SAT rollouts/sec` via `noema score-batch`).
+- **Live End-to-End Universal 8-Family Validation on NVIDIA GeForce RTX 4070 Ti (`Qwen/Qwen2.5-Coder-1.5B-Instruct`, native `bf16` LoRA `r=32`, peak VRAM `5.43 GB`, 80 strictly held-out unseen contracts — 10 per family, 0% Merkle & 0% spec overlap):**
 
-| Stage (RTX 4070 Ti, `bf16` LoRA) | Valid IR | **64-Bit SAT Pass@1** | **SAT Pass@2** (+1 CEX turn) | Mean Reward | Time |
+| Stage (RTX 4070 Ti, `bf16` LoRA) | Valid IR | **Formally Verified Pass@1** | Mean Fuzz Acc | Mean RLVR Reward | Time |
 |---|---:|---:|---:|---:|---:|
-| **Baseline** (Untrained `Qwen2.5-Coder-1.5B`) | `0.0%` | `0.0%` (`0/50`) | `0.0%` (`0/50`) | `0.000` | `26.6s` |
-| **After 2-Epoch LoRA SFT** (`3,500` SAT rows) | `96.0%` | `72.0%` (`36/50`) | `74.0%` (`37/50`) | `1.157` | `955.9s` |
-| **After 40-Step Live Online GRPO RLVR** (`noema score-batch`) | `94.0%` | **`78.0%` (`39/50`)** | **`80.0%` (`40/50`)** | **`1.225`** | `143.0s` |
+| **Baseline** (Untrained `Qwen2.5-Coder-1.5B`) | `0.0%` (`0/80`) | `0.0%` (`0/80`) | `0.0%` | `0.000` | `36.7s` |
+| **After 2-Epoch LoRA SFT** (`4,800` 8-family rows) | `100.0%` (`80/80`) | `76.2%` (`61/80`) | `86.7%` | `1.232` | `1501.4s` |
+| **After 50-Step Live Online GRPO RLVR** (`noema score-batch`) | **`100.0%` (`80/80`)** | **`92.5%` (`74/80`)** *(+16.3 pts!)* | **`94.9%`** | **`1.447`** | `171.3s` |
 
-  - **Per-Family Pass@1 After Online GRPO:** **`bitwise_bmi` `9/9 (100%)`**, **`branchless_math` `7/7 (100%)`** (up from `5/7` before GRPO!), **`fused_pipeline` `7/7 (100%)`**, **`magic_div_opt` `9/10 (90%)`**, **`deep_compositional` `7/10 (70%)`** (**`39/43 = 90.7%`** across all 5 structured families; `procedural_dag` deep random trees `0/7` at 1.5B scale — the primary headroom for scaling to `Qwen4-35B-A3B`).
-  - **Live Bare-Metal V8 WebAssembly Execution:** On unseen contract `((a + 520) - 520) * 9 + (b ^ b) + 520`, our trained 1.5B Qwen emitted `<nma>a2; c 520; v0; c 3; shl 1 2; add 1 3; add 0 4</nma>` (canceling `±520`, dropping dead `b ^ b`, strength-reducing `* 9` → `(a << 3) + a`), verified **`SAT_PROVED (all 2^128)`**, compiled via `noema compile-ir` + `noema wasm` to **26 B `.nma` → 88 B `.wasm`**, and executed **bit-exact in Node.js V8 (`qwen_fn(1234567, -42) == 11111623`)**!
-- **Self-Hosting Zero-Python RTX 4070 Ti Execution (`noema ai-synth` — `v0.8.0`):**
-  - Exported our trained `qwen15b_noema_v2_grpo` LoRA via [`training/export_noema_gguf.py`](training/export_noema_gguf.py) in `18.2s` to a standalone **`945.0 MiB` `Q4_0` GGUF v3** (`Q8_0` embeddings/LM-head, 28 layers `Q4_0`, Q/K/V biases, NeoX RoPE, ChatML BPE), then ran **`noema ai-synth`** purely in zero-dependency Rust + raw RTX 4070 Ti PTX (**`1,051.9 MiB` VRAM, `186.4–187.3 tok/s`, zero Python / zero PyTorch / zero `llama.cpp`**) on 3 brand-new unseen 10–16 node contracts (**3/3 solved on Attempt 1/3**):
+  - **Per-Family Unseen Pass@1 After Online GRPO (6/8 families hit `100%`!):** **`bitwise_bmi` `10/10`**, **`branchless_math` `10/10`**, **`magic_div_opt` `10/10`** *(up from `5/10` before GRPO!)*, **`fused_pipeline` `10/10`**, **`array_fold_filter` `10/10`**, **`array_map_f32_simd` `10/10`**, **`procedural_dag` `8/10`**, **`deep_compositional` `6/10`**.
+- **Self-Hosting Zero-Python Multi-Target Execution (`noema ai-synth` — `v0.9.0`):**
+  - Exported our trained `qwen15b_noema_v3_grpo` LoRA via [`training/export_noema_gguf.py`](training/export_noema_gguf.py) in `17.3s` to **`noema-qwen-1.5b-v3-q4_0.gguf` (`945.0 MiB` — downloadable directly from the [`v0.9.0` GitHub Release](https://github.com/fcoltro/noema/releases/tag/v0.9.0)!)**.
+  - Ran **ONE single `noema ai-synth` command** purely in zero-dependency Rust + raw RTX 4070 Ti PTX (**`1,051.9 MiB` VRAM, `560.7 ms` load, `181.7–183.5 tok/s`, zero Python / zero PyTorch / zero `llama.cpp` / zero external linkers**) on the 4-kernel bundle [`examples/ai_universal_bundle.nmac`](examples/ai_universal_bundle.nmac) (**4/4 solved on Attempt 1/4**), emitting a `391 B` Merkle `.nmam` module, a **`2,560 B` zero-linker Windows x64 PE32+ `.dll` + ELF64 `.o` + C `.h` + Python `.py`**, ARM64 `.o`, CUDA PTX (`sm_89`), Vulkan SPIR-V 1.0 `.spv`, and WebAssembly 1.0 `.wasm` — all live-executed bit-exact on x86-64/AVX2 (via `ctypes.CDLL`) and Node.js V8:
 
-| Unseen Contract (`noema ai-synth`, Pure Rust + RTX PTX) | Formal Gate | Decode Rate | Synth+SAT | Emitted `.nma` → `.wasm` | Live V8 Check |
-|---|---|---:|---:|---|---|
-| `select((a*7+42) > b, clamp(a*7+42, b, c), 0)` *(Qwen emitted `(a<<3)-a`!)* | Verified 2K (Attempt 1/3) | **187.3 tok/s** | 2.51s | `44 B` `.nma` → `140 B` `.wasm` (`100 B` x86) | `150`, `0` **EXACT** |
-| `((a / 13) + 77) ^ ((a << 7) \| (a >> 57))` *(E-Graph lowered to `mulhi_u` + `rol`!)* | **SAT PROVED ($2^{64}$)** (1/3) | **186.4 tok/s** | 1.56s | `45 B` `.nma` → `222 B` `.wasm` (`87 B` x86) | `166577` **EXACT** |
-| `clamp((rol(a ^ b, 13) * 5 + c) ^ (a >> 7), -100, 250)` *(16 SSA nodes!)* | **SAT PROVED ($2^{192}$)** (1/3) | **186.5 tok/s** | 1.73s | `52 B` `.nma` → `151 B` `.wasm` (`117 B` x86) | `250` **EXACT** |
+| Unseen Bundle Kernel (`noema ai-synth`, Single VRAM Load) | Formal Gate | Decode Rate | Emitted Targets | Live Hardware Check (PE32+ DLL & V8 Wasm) |
+|---|---|---:|---|---|
+| **`scalar_div_rot`** (`((a/13)+91) ^ ((a<<11)\|(a>>53))`) | **SAT PROVED ($2^{64}$)** (1/4) | **183.1 tok/s** | `45 B` `.nma` · `87 B` x86 · `60 B` ARM64 · `225 B` Wasm | DLL & V8: `252848914623` **BIT-EXACT** |
+| **`vec_fold_clamp`** (`array_fold(add)`, Qwen emitted `(x<<2)+x`!) | **SAT PROVED ($2^{192}$)** (1/4) | **183.3 tok/s** | `51 B` `.nma` · `679 B` AVX2 · `4.4 KB` PTX · `3.6 KB` SPIR-V · `198 B` Wasm | DLL & V8: `17946` **BIT-EXACT** |
+| **`vec_filter_mask`** (`array_filter`, `(x>p0)&((x&7)!=0)`) | **SAT PROVED ($2^{128}$)** (1/4) | **183.5 tok/s** | `35 B` `.nma` · `150 B` branchless x86-64 stream compaction | DLL: `79` filtered elems **BIT-EXACT** |
+| **`vec_f32_relu_fma`** (`array_map_f32`, OOD const `1.75`!) | **F32 IEEE-754 2K** (1/4) | **181.7 tok/s** | `36 B` `.nma` · `436 B` AVX2+FMA · `1.1 KB` PTX · `996 B` SPIR-V · `152 B` Wasm | DLL & V8: `[0, 0, 1.75, 3, 6.75, 13, 0, 26.75, 9.875]` **EXACT** |
 
 - **Ready-to-Run Training & Export Recipes:** See [`training/README.md`](training/README.md), [`training/train_qwen_noema.py`](training/train_qwen_noema.py), and [`training/export_noema_gguf.py`](training/export_noema_gguf.py).
 
@@ -152,33 +151,35 @@ Upgraded with 2-parent elite crossover, targeted single-step operand mutation, a
 Requirements: Rust toolchain (`cargo` / `rustc`). **Zero external crates.** Optional NVIDIA (`nvcuda.dll` / `libcuda.so.1`) or Vulkan (`vulkan-1.dll` / `libvulkan.so.1`) GPU driver for live GPU acceleration.
 
 ```bash
-# 1. Run all 33 tests (SAT equivalence & overflow, Qwen2 ChatML/RLVR, GGUF Q4/Q8 GQA, Tensor Core fusion, Wasm, Pipeline, 10-tool MCP, ARM64 NEON, Vulkan SPIR-V)
+# 1. Run all 34 tests (SAT equivalence & overflow, F32/filter/bundle RLVR, Qwen2 ChatML, GGUF Q4/Q8 GQA, Tensor Core fusion, Wasm, Pipeline, 10-tool MCP, ARM64 NEON, Vulkan SPIR-V)
 cargo test --release
 
-# 2. Self-hosting neural-symbolic synthesis (zero Python! runs exported Qwen GGUF on RTX PTX -> SAT proof -> .nma + .wasm!)
-./target/release/noema ai-synth examples/masked_blend.nmac --model noema-qwen-1.5b-q4_0.gguf -o artifacts/ai_blend.nma --wasm artifacts/ai_blend.wasm
+# 2. Download pretrained NOEMA Qwen2.5-1.5B-v3 GGUF (945 MiB) & run zero-Python multi-target neural synthesis!
+gh release download v0.9.0 -R fcoltro/noema -p "noema-qwen-1.5b-v3-q4_0.gguf"
+./target/release/noema ai-synth examples/ai_universal_bundle.nmac --model noema-qwen-1.5b-v3-q4_0.gguf \
+  --module artifacts/ai_bundle.nmam --build artifacts/ai_bundle_lib --ptx artifacts/ai.ptx --spirv artifacts/ai.spv --wasm artifacts/ai.wasm
 
-# 3. Generate SAT-verified SFT + multi-turn debug examples, benchmark RLVR scorer & compile Token IR directly!
+# 3. Generate 8-family SAT/F32-verified SFT + multi-turn debug examples, benchmark RLVR scorer & compile Token IR directly!
 ./target/release/noema dataset-gen -n 5000 -o artifacts/noema_sft.jsonl
 ./target/release/noema compile-ir "<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>" -o artifacts/from_ir.nma
 PYTHONPATH=python python training/train_qwen_noema.py --dry-run --count 2000
 
-# 3. Chat live with ANY real pretrained GGUF LLM (Llama / SmolLM2 / TinyLlama / Qwen2 Q4_0 / Q8_0 / F16 / F32!)
+# 4. Chat live with ANY real pretrained GGUF LLM (Llama / SmolLM2 / TinyLlama / Qwen2 Q4_0 / Q8_0 / F16 / F32!)
 ./target/release/noema chat SmolLM2-135M-Instruct-Q4_0.gguf "Explain quantum physics simply:" --max-tokens 64 --temp 0.0
 
-# 3. Run the autonomous hardware GPU Auto-Tuner & Tensor Core .nma epilogue fusion benchmark
+# 5. Run the autonomous hardware GPU Auto-Tuner & Tensor Core .nma epilogue fusion benchmark
 ./target/release/noema autotune
 
-# 4. Run GPU-Parallel .nma Synthesis v2 (6/6 SAT PROVED at 2.90B prefix programs/sec!)
+# 6. Run GPU-Parallel .nma Synthesis v2 (6/6 SAT PROVED at 2.90B prefix programs/sec!)
 ./target/release/noema gpu-synth
 
-# 5. Run Zero-Allocation Multi-Stage Pipeline Deforestation + SAT Overflow Prover
+# 7. Run Zero-Allocation Multi-Stage Pipeline Deforestation + SAT Overflow Prover
 ./target/release/noema pipeline
 
-# 6. Start the native zero-dependency 8-tool MCP JSON-RPC 2.0 server (see examples/mcp_config.json)
+# 8. Start the native zero-dependency 10-tool MCP JSON-RPC 2.0 server (see examples/mcp_config.json)
 ./target/release/noema mcp
 
-# 7. Cross-compile ANY .nma binary to all 5 targets (x86-64 DLL/ELF, ARM64 ELF/Mach-O, PTX, SPIR-V, WebAssembly 1.0!)
+# 9. Cross-compile ANY .nma binary to all 5 targets (x86-64 DLL/ELF, ARM64 ELF/Mach-O, PTX, SPIR-V, WebAssembly 1.0!)
 ./target/release/noema synth examples/masked_blend.nmac -o artifacts/custom_blend.nma
 ./target/release/noema wasm artifacts/custom_blend.nma -o artifacts/custom_blend.wasm --export blend
 ./target/release/noema arm64 artifacts/custom_blend.nma --macho -o artifacts/blend_apple_silicon.o
@@ -186,7 +187,7 @@ PYTHONPATH=python python training/train_qwen_noema.py --dry-run --count 2000
 ./target/release/noema ptx --tc sm_89
 ./target/release/noema build artifacts/custom_blend.nma --out artifacts/custom_lib
 
-# 8. Drop-in Python SDK (Windows DLL, Linux .so, macOS .dylib)
+# 10. Drop-in Python SDK (Windows DLL, Linux .so, macOS .dylib)
 PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); print(hex(f(0xFF00, 0x00FF, 0x0F0F)))"
 ```
 

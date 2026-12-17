@@ -1,0 +1,25 @@
+# NOEMA v0.9 Universal Multi-Kernel Neural Synthesis Bundle
+# Run in ONE zero-Python RTX PTX pass (loads Qwen2.5-NOEMA GGUF once in VRAM):
+#   noema ai-synth examples/ai_universal_bundle.nmac --model noema-qwen-1.5b-v3-q4_0.gguf \
+#     --module artifacts/ai_universal.nmam --build artifacts/ai_universal_lib \
+#     --ptx artifacts/ai_universal.ptx --spirv artifacts/ai_universal.spv --wasm artifacts/ai_universal.wasm
+
+contract scalar_div_rot
+kind scalar(1)
+spec ((a / 13) + 91) ^ ((a << 11) | (a >> 53))
+verify sat
+
+contract vec_fold_clamp
+kind array_fold(add)
+spec select(x > p0, clamp(x * 5 + 19, p0, p1), 0)
+verify sat
+
+contract vec_filter_mask
+kind array_filter
+spec (x > p0) & ((x & 7) != 0)
+verify sat
+
+contract vec_f32_relu_fma
+kind array_map_f32
+spec relu(fma(x, p0, 1.75))
+verify f32
