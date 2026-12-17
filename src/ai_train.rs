@@ -1350,3 +1350,170 @@ pub fn generate_verified_dataset(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
 }
+
+// =============================================================================
+// 4. Self-Hosting Neural-Symbolic Compiler (`noema ai-synth`)
+//    Zero Python, Zero PyTorch, Zero llama.cpp: runs a NOEMA-trained Qwen GGUF
+//    natively on RTX PTX (or CPU), proves output via 64-bit CDCL SAT, performs
+//    incremental KV-cached SAT counterexample self-repair, and E-Graph lowers!
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct AiSynthReport {
+    pub program: Program,
+    pub raw_ir: String,
+    pub proof_label: String,
+    pub sat_proved: bool,
+    pub attempts_used: usize,
+    pub total_tokens_generated: usize,
+    pub decode_tok_per_sec: f64,
+    pub model_load_ms: f64,
+    pub synth_ms: f64,
+    pub device_label: String,
+    pub x86_bytes: usize,
+    pub arm64_bytes: usize,
+    pub wasm_bytes: usize,
+}
+
+/// Synthesize a verified `.nma` Program from a `.nmac` Boundary Contract using a local
+/// NOEMA-trained GGUF model running natively inside NOEMA's zero-dep PTX/CPU engine,
+/// gated by 64-bit CDCL SAT equivalence + incremental KV-cached counterexample self-repair!
+pub fn neural_synthesize_contract(
+    model_path: &Path,
+    contract_text: &str,
+    max_retries: usize,
+    force_cpu: bool,
+) -> Result<AiSynthReport, String> {
+    use crate::cuda_rt::CudaRuntime;
+    use crate::gguf::{CpuGgufRunner, GgufModel, GpuGgufRunner};
+
+    // Validate contract up front before loading the GGUF model
+    let _spec = parse_contract_str(contract_text)?;
+
+    let t_load = Instant::now();
+    let model = GgufModel::load(model_path, 2048)?;
+    let model_load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
+
+    let t_synth = Instant::now();
+    let mut rng = Rng64(0xA157_2026_0800_CAFE);
+    let retries = max_retries.clamp(1, 5);
+
+    let initial_prompt = format!(
+        "<|im_start|>system\n{NOEMA_SYSTEM_PROMPT}<|im_end|>\n<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n",
+        contract_text.trim()
+    );
+    let initial_tokens = model.tokenizer.encode(&initial_prompt, false);
+
+    let cuda_rt = if force_cpu { None } else { CudaRuntime::try_init().ok() };
+    enum Runner<'a> {
+        Gpu(GpuGgufRunner<'a>),
+        Cpu(CpuGgufRunner<'a>),
+    }
+
+    let (mut runner, device_label) = if let Some(ref rt) = cuda_rt {
+        let gpu = GpuGgufRunner::new(rt, &model)?;
+        let lbl = format!(
+            "{} ({} SMs, {:.1} MiB VRAM)",
+            rt.info.name,
+            rt.info.sm_count,
+            gpu.vram_used_bytes as f64 / (1024.0 * 1024.0)
+        );
+        (Runner::Gpu(gpu), lbl)
+    } else {
+        (Runner::Cpu(CpuGgufRunner::new(&model)), "Multi-Core CPU (zero-dep)".to_string())
+    };
+
+    let mut cur_pos = 0usize;
+    let mut next_prompt_tokens = initial_tokens;
+    let mut total_gen_tokens = 0usize;
+    let mut total_decode_sec = 0.0f64;
+    let mut best_ir = String::new();
+    let mut best_score: Option<RlvrScore> = None;
+
+    for attempt in 1..=retries {
+        let temp = if attempt == 1 { 0.0 } else { 0.35 };
+        let (gen_text, n_tok, new_pos, dt_sec) = match &mut runner {
+            Runner::Gpu(g) => g.generate_from_tokens(
+                &next_prompt_tokens,
+                cur_pos,
+                160,
+                temp,
+                0.95,
+                Some("</nma>"),
+                &mut rng,
+            )?,
+            Runner::Cpu(c) => c.generate_from_tokens(
+                &next_prompt_tokens,
+                cur_pos,
+                160,
+                temp,
+                0.95,
+                Some("</nma>"),
+                &mut rng,
+            )?,
+        };
+        cur_pos = new_pos;
+        total_gen_tokens += n_tok;
+        total_decode_sec += dt_sec;
+
+        let sc = score_rlvr_candidate(contract_text, &gen_text, None);
+        let better = best_score
+            .as_ref()
+            .map_or(true, |prev| sc.total_reward > prev.total_reward);
+        if better {
+            best_ir = gen_text.clone();
+            best_score = Some(sc.clone());
+        }
+
+        if sc.sat_proved {
+            let parsed = parse_token_ir(&gen_text)?;
+            // Deterministic E-Graph superoptimization (lowers udiv/urem -> mulhiu, fuses BMI1/rol!)
+            let lowered = superoptimize(&parsed, CostModel::default()).0.compact();
+            let prog = Program::scalar(lowered);
+            let x86_b = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
+            let arm_b = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
+            let wasm_b = compile_program_wasm(&prog, "noema_kernel").map(|w| w.len()).unwrap_or(0);
+            return Ok(AiSynthReport {
+                program: prog,
+                raw_ir: gen_text.trim().to_string(),
+                proof_label: sc.proof_label,
+                sat_proved: true,
+                attempts_used: attempt,
+                total_tokens_generated: total_gen_tokens,
+                decode_tok_per_sec: (total_gen_tokens as f64) / total_decode_sec.max(1e-6),
+                model_load_ms,
+                synth_ms: t_synth.elapsed().as_secs_f64() * 1000.0,
+                device_label,
+                x86_bytes: x86_b,
+                arm64_bytes: arm_b,
+                wasm_bytes: wasm_b,
+            });
+        }
+
+        // Incremental KV-cached SAT counterexample self-repair turn!
+        if attempt < retries {
+            let fb = if let Some(ref cex) = sc.counterexample {
+                format!(
+                    "VERIFICATION FAILED ({}): counterexample args={cex:?}. Fix the NOEMA graph and emit ONLY <nma>...</nma>.",
+                    sc.proof_label
+                )
+            } else {
+                format!(
+                    "VERIFICATION FAILED ({}: {}). Fix the NOEMA Token IR syntax and emit ONLY <nma>...</nma>.",
+                    sc.proof_label,
+                    sc.error.as_deref().unwrap_or("invalid")
+                )
+            };
+            let delta = format!("<|im_end|>\n<|im_start|>user\n{fb}<|im_end|>\n<|im_start|>assistant\n");
+            next_prompt_tokens = model.tokenizer.encode(&delta, false);
+        }
+    }
+
+    let last = best_score.unwrap();
+    Err(format!(
+        "neural synthesis did not reach SAT proof after {retries} attempts (best={}, reward={:.3}, raw=`{}`)",
+        last.proof_label,
+        last.total_reward,
+        best_ir.trim()
+    ))
+}

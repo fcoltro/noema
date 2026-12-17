@@ -908,6 +908,62 @@ fn cmd_arm64(nma_path: &str, out_obj: Option<&str>, macho: bool) -> Result<(), S
     Ok(())
 }
 
+fn cmd_ai_synth(
+    contract_arg: &str,
+    model_path: &str,
+    out_nma: &str,
+    out_wasm: Option<&str>,
+    max_retries: usize,
+    force_cpu: bool,
+) -> Result<(), String> {
+    let contract_text = if Path::new(contract_arg).exists() {
+        fs::read_to_string(contract_arg)
+            .map_err(|e| format!("failed reading contract '{contract_arg}': {e}"))?
+    } else {
+        contract_arg.to_string()
+    };
+
+    let rep = noema::ai_train::neural_synthesize_contract(
+        Path::new(model_path),
+        &contract_text,
+        max_retries,
+        force_cpu,
+    )?;
+    let bytes = encode_program(&rep.program);
+    if let Some(parent) = Path::new(out_nma).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(out_nma, &bytes).map_err(|e| format!("failed writing '{out_nma}': {e}"))?;
+
+    println!("================================================================================");
+    println!("  NOEMA v0.8 — Self-Hosting Neural-Symbolic Compiler (`noema ai-synth`)");
+    println!("================================================================================");
+    println!("  Model        : {model_path}");
+    println!("  Device       : {}", rep.device_label);
+    println!("  Neural IR    : {}", rep.raw_ir);
+    println!("  Formal Gate  : {} (attempts={}/{max_retries})", rep.proof_label, rep.attempts_used);
+    println!("  Performance  : load={:.1} ms | synth+SAT={:.1} ms | {} toks @ {:.1} tok/s",
+        rep.model_load_ms, rep.synth_ms, rep.total_tokens_generated, rep.decode_tok_per_sec);
+    println!("  Binary .nma  : `{out_nma}` ({} bytes, {} nodes, Merkle={})",
+        bytes.len(), rep.program.graph.nodes.len(), rep.program.root_hash());
+    println!("  Native Sizes : x86-64={} B | ARM64={} B | WebAssembly 1.0={} B",
+        rep.x86_bytes, rep.arm64_bytes, rep.wasm_bytes);
+
+    if let Some(wp) = out_wasm {
+        let wasm = noema::wasm::compile_program_wasm(&rep.program, "noema_ai_fn")?;
+        if let Some(parent) = Path::new(wp).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        fs::write(wp, &wasm).map_err(|e| format!("failed writing '{wp}': {e}"))?;
+        println!("  WebAssembly  : `{wp}` ({} bytes, export=`noema_ai_fn`)", wasm.len());
+    }
+    Ok(())
+}
+
 fn cmd_compile_ir(ir_arg: &str, out_path: &str, optimize: bool) -> Result<(), String> {
     let raw_ir = if Path::new(ir_arg).exists() {
         fs::read_to_string(ir_arg).map_err(|e| format!("read '{ir_arg}' failed: {e}"))?
@@ -1272,6 +1328,52 @@ fn main() {
         Some("score-batch") => {
             noema::ai_train::run_score_batch_stdio().map_err(|e| format!("score-batch I/O error: {e}"))
         }
+        Some("ai-synth") => match args.get(2) {
+            Some(contract_arg) => {
+                let mut model_path: Option<String> = None;
+                let mut out_nma = "artifacts/ai_synth.nma".to_string();
+                let mut out_wasm: Option<String> = None;
+                let mut retries = 3usize;
+                let mut force_cpu = false;
+                let mut i = 3;
+                while i < args.len() {
+                    match args[i].as_str() {
+                        "--model" | "-m" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                model_path = Some(v.clone());
+                            }
+                        }
+                        "-o" | "--out" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                out_nma = v.clone();
+                            }
+                        }
+                        "--wasm" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                out_wasm = Some(v.clone());
+                            }
+                        }
+                        "--retries" => {
+                            i += 1;
+                            if let Some(v) = args.get(i) {
+                                retries = v.parse().unwrap_or(3);
+                            }
+                        }
+                        "--cpu" => force_cpu = true,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                match model_path {
+                    Some(mp) => cmd_ai_synth(contract_arg, &mp, &out_nma, out_wasm.as_deref(), retries, force_cpu),
+                    None => Err("Usage: noema ai-synth <contract.nmac> --model <noema-qwen.gguf> [-o out.nma] [--wasm out.wasm] [--retries 3] [--cpu]".into()),
+                }
+            }
+            None => Err("Usage: noema ai-synth <contract.nmac> --model <noema-qwen.gguf> [-o out.nma] [--wasm out.wasm]".into()),
+        },
         Some("compile-ir") => match args.get(2) {
             Some(ir_arg) => {
                 let mut out_path = "out.nma";
@@ -2491,7 +2593,7 @@ mod tests {
             Some(noema::mcp::JsonValue::Array(arr)) => arr,
             other => panic!("expected tools array, got {other:?}"),
         };
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
 
         // 4. Call noema_hw_info
         let r_hw = handle_jsonrpc_line(
@@ -3165,6 +3267,52 @@ mod tests {
         let first = noema::mcp::parse_json(text.lines().next().unwrap()).unwrap();
         assert!(first.get("messages").is_some());
         assert!(first.get("merkle_hash").is_some());
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_qwen2_chatml_special_tokens_and_digit_bpe() {
+        use noema::gguf::{GgmlType, GgufFile, GgufTokenizer, GgufValue, write_gguf_v3};
+
+        // Build minimal GPT-2 / Qwen2 BPE GGUF with ChatML special tokens + single-digit vocab!
+        let vocab_list = [
+            "<|endoftext|>",
+            "<|im_start|>",
+            "<|im_end|>",
+            "system",
+            "user",
+            "assistant",
+            "\u{010A}", // '\n' in GPT-2 byte map
+            "a",
+            "b",
+            "c",
+            "0",
+            "1",
+            "2",
+            "5",
+            "\u{0120}a", // " a"
+            "ab",
+        ];
+        let tokens: Vec<GgufValue> = vocab_list.iter().map(|s| GgufValue::Str((*s).into())).collect();
+        let merges = vec![GgufValue::Str("a b".into())];
+        let meta = vec![
+            ("tokenizer.ggml.model".into(), GgufValue::Str("gpt2".into())),
+            ("tokenizer.ggml.bos_token_id".into(), GgufValue::U32(0)),
+            ("tokenizer.ggml.eos_token_id".into(), GgufValue::U32(2)),
+            ("tokenizer.ggml.tokens".into(), GgufValue::Array(tokens)),
+            ("tokenizer.ggml.merges".into(), GgufValue::Array(merges)),
+        ];
+        let dummy = vec![("w".into(), vec![4u64], GgmlType::F32, vec![0u8; 16])];
+        let tmp = std::env::temp_dir().join("noema_test_qwen2_tok.gguf");
+        write_gguf_v3(&tmp, &meta, &dummy).unwrap();
+        let gf = GgufFile::open(&tmp).unwrap();
+        let tok = GgufTokenizer::from_gguf(&gf).unwrap();
+
+        // Must recognize <|im_start|>=1, <|im_end|>=2, and split digits 5, 2, 0 individually!
+        let ids = tok.encode("<|im_start|>ab520<|im_end|>", false);
+        assert_eq!(ids, vec![1, 15, 13, 12, 10, 2]);
+        assert!(tok.is_stop_token(2));
+        assert!(tok.is_stop_token(0));
         let _ = fs::remove_file(&tmp);
     }
 }

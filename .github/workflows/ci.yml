@@ -25,10 +25,10 @@ jobs:
       - name: Run formal verification, SAT, RLVR, GGUF, LLM, MCP, ARM64/NEON, SPIR-V, Wasm & Pipeline test suite
         run: cargo test --release -- --nocapture
 
-      - name: Run NOEMA v0.7 native arena
+      - name: Run NOEMA v0.8 native arena
         run: cargo run --release
 
-      - name: Verify .nmac CLI, PTX Tensor Core V2/W4A8, ARM64 ELF64/Mach-O, SPIR-V, Wasm, Pipeline, RLVR Dataset/Scorer, 9-tool MCP, Packaging & Python SDK
+      - name: Verify .nmac CLI, PTX Tensor Core V2/W4A8, ARM64 ELF64/Mach-O, SPIR-V, Wasm, Pipeline, RLVR Dataset/Scorer, 10-tool MCP, Packaging & Python SDK
         shell: bash
         run: |
           ./target/release/noema synth examples/masked_blend.nmac -o artifacts/ci_blend.nma
@@ -47,11 +47,14 @@ jobs:
           echo "$PIPE_OUT"
           echo "$PIPE_OUT" | grep -F "SAT PROVED (0 signed overflows in domain)" > /dev/null
           MCP_OUT=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"noema_eval_nma","arguments":{"preset":"masked_blend","args":[65280,255,3855]}}}\n{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"noema_score_rlvr","arguments":{"contract_text":"contract mb\\nkind scalar(3)\\nspec (a & ~c) | (b & c)\\nverify sat","candidate_ir":"<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>"}}}\n' | ./target/release/noema mcp)
+          echo "$MCP_OUT" | grep -F "noema_ai_synth" > /dev/null
           echo "$MCP_OUT" | grep -F "61455" > /dev/null
           echo "$MCP_OUT" | grep -F "SAT_PROVED" > /dev/null
+          python3 -m py_compile training/export_noema_gguf.py || python -m py_compile training/export_noema_gguf.py
           PYTHONPATH=python python3 training/train_qwen_noema.py --dry-run --count 40 --dataset artifacts/ci_sft.jsonl || PYTHONPATH=python python training/train_qwen_noema.py --dry-run --count 40 --dataset artifacts/ci_sft.jsonl
           PKG_OUT=$(cargo package --allow-dirty --list)
           echo "$PKG_OUT" | grep -F "src/ai_train.rs" > /dev/null
+          echo "$PKG_OUT" | grep -F "training/export_noema_gguf.py" > /dev/null
           PYTHONPATH=python python3 -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')" || PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')"
 
       - name: Verify live Python FFI against zero-linker Windows PE32+ DLL

@@ -1,9 +1,9 @@
-# NOEMA v0.7
+# NOEMA v0.8
 
 [![CI](https://github.com/fcoltro/noema/actions/workflows/ci.yml/badge.svg)](https://github.com/fcoltro/noema/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-> **NOEMA** (Ancient Greek *νόημα* — pure thought, contrasted with *λόγος* / words) is a **zero-dependency, post-human programming language, 64-bit CDCL SAT prover (equivalence & signed-overflow), E-Graph superoptimizer, LLM SFT + GRPO RLVR training & verification factory (for `Qwen4-35B-A3B` & local Qwen models), GPU-parallel program synthesizer, real GGUF quantized LLM inference engine, native 9-tool MCP server, zero-allocation pipeline compiler, and 5-target bare-metal compiler** lowering a single `.nma` binary Merkle graph directly to **x86-64/AVX2/FMA3**, **ARM64/AArch64+NEON (Linux ELF64 & Apple Silicon Mach-O + `MAP_JIT`)**, **NVIDIA CUDA PTX + `cp.async` Tensor Cores (`mma.sync`) with general `.nma` epilogue fusion**, **Khronos Vulkan SPIR-V 1.0**, and **WebAssembly 1.0 (`.wasm`)**.
+> **NOEMA** (Ancient Greek *νόημα* — pure thought, contrasted with *λόγος* / words) is a **zero-dependency, self-hosting neural-symbolic post-human programming language, 64-bit CDCL SAT prover (equivalence & signed-overflow), E-Graph superoptimizer, LLM SFT + GRPO RLVR training factory, native GGUF Qwen/Llama RTX PTX engine (`noema ai-synth` & `noema chat`), 10-tool MCP server, zero-allocation pipeline compiler, and 5-target bare-metal compiler** lowering a single `.nma` binary Merkle graph directly to **x86-64/AVX2/FMA3**, **ARM64/AArch64+NEON (Linux ELF64 & Apple Silicon Mach-O + `MAP_JIT`)**, **NVIDIA CUDA PTX + `cp.async` Tensor Cores (`mma.sync`) with general `.nma` epilogue fusion**, **Khronos Vulkan SPIR-V 1.0**, and **WebAssembly 1.0 (`.wasm`)**.
 
 ---
 
@@ -21,7 +21,8 @@ Inspired by AlphaZero, **NOEMA** drops human readability inside the implementati
   4. **Cross-Vendor Khronos Vulkan SPIR-V 1.0 (`.spv`)** (portable across AMD, Intel, Apple, NVIDIA; live compute execution via zero-dep `vulkan-1.dll` / `libvulkan.so.1` for fused `ArrayMapF32`, 64-bit workgroup-reduction `ArrayFold`, and universal `GemmI8`)
   5. **WebAssembly 1.0 Binary (`.wasm`)** (zero-dependency `\0asm` LEB128 module emitter for `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, and `ArrayMapF32` + built-in binary Wasm 1.0 stack-machine verifier, portable to every browser, V8/Node.js, Wasmtime, and edge WASI runtime!)
 - **AI-Native Interfaces:**
-  - **Native 9-Tool MCP Server (`noema mcp`):** Zero-dependency JSON-RPC 2.0 Model Context Protocol (`2024-11-05`) stdio server exposing `noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, `noema_compile_target` (including `wasm`!), `noema_eval_nma`, `noema_gpu_synth`, `noema_autotune`, and **`noema_score_rlvr`** — drop-in config in [`examples/mcp_config.json`](examples/mcp_config.json).
+  - **Native 10-Tool MCP Server (`noema mcp`):** Zero-dependency JSON-RPC 2.0 Model Context Protocol (`2024-11-05`) stdio server exposing `noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, `noema_compile_target` (including `wasm`!), `noema_eval_nma`, `noema_gpu_synth`, `noema_autotune`, `noema_score_rlvr`, and **`noema_ai_synth`** — drop-in config in [`examples/mcp_config.json`](examples/mcp_config.json).
+  - **Self-Hosting Neural-Symbolic Compiler (`noema ai-synth` + `training/export_noema_gguf.py`):** Merges our RLVR-trained Qwen2.5 LoRA into a standalone `Q4_0` GGUF (`945 MiB`) and runs it **directly inside `noema` via raw RTX PTX (`187 tok/s`, `1,052 MiB` VRAM, zero Python/PyTorch/`llama.cpp`)** with incremental KV-cached 64-bit SAT counterexample self-repair and automatic E-Graph lowering!
   - **LLM SFT + GRPO RLVR Training Factory (`noema dataset-gen`, `noema score-batch`, `training/train_qwen_noema.py`):** Trains open-weight LLMs (local 12 GB `Qwen2.5-Coder-3B` or cloud 80 GB `Qwen4-35B-A3B`) to emit bijective `NoemaTokenIR` (`<nma>...</nma>`) backed by unhackable 64-bit CDCL SAT proofs, exact counterexample self-debugging, and bare-metal native code-size rewards!
   - **Drop-In Rust Crate + Python SDK (`python/noema/`):** Use `noema::Engine` (content-addressed `MerkleCache` + automatic CPU/GPU/Hybrid routing) in Rust, or `import noema; fn = noema.compile_contract(...)` directly in Python across Windows, Linux, and macOS!
 
@@ -47,7 +48,16 @@ NOEMA serves as a zero-dependency **AlphaZero-style RLVR environment** so LLMs (
 
   - **Per-Family Pass@1 After Online GRPO:** **`bitwise_bmi` `9/9 (100%)`**, **`branchless_math` `7/7 (100%)`** (up from `5/7` before GRPO!), **`fused_pipeline` `7/7 (100%)`**, **`magic_div_opt` `9/10 (90%)`**, **`deep_compositional` `7/10 (70%)`** (**`39/43 = 90.7%`** across all 5 structured families; `procedural_dag` deep random trees `0/7` at 1.5B scale — the primary headroom for scaling to `Qwen4-35B-A3B`).
   - **Live Bare-Metal V8 WebAssembly Execution:** On unseen contract `((a + 520) - 520) * 9 + (b ^ b) + 520`, our trained 1.5B Qwen emitted `<nma>a2; c 520; v0; c 3; shl 1 2; add 1 3; add 0 4</nma>` (canceling `±520`, dropping dead `b ^ b`, strength-reducing `* 9` → `(a << 3) + a`), verified **`SAT_PROVED (all 2^128)`**, compiled via `noema compile-ir` + `noema wasm` to **26 B `.nma` → 88 B `.wasm`**, and executed **bit-exact in Node.js V8 (`qwen_fn(1234567, -42) == 11111623`)**!
-- **Ready-to-Run Training Recipes:** See [`training/README.md`](training/README.md) and [`training/train_qwen_noema.py`](training/train_qwen_noema.py) (`--profile local-12gb` and `--profile qwen4-35b`).
+- **Self-Hosting Zero-Python RTX 4070 Ti Execution (`noema ai-synth` — `v0.8.0`):**
+  - Exported our trained `qwen15b_noema_v2_grpo` LoRA via [`training/export_noema_gguf.py`](training/export_noema_gguf.py) in `18.2s` to a standalone **`945.0 MiB` `Q4_0` GGUF v3** (`Q8_0` embeddings/LM-head, 28 layers `Q4_0`, Q/K/V biases, NeoX RoPE, ChatML BPE), then ran **`noema ai-synth`** purely in zero-dependency Rust + raw RTX 4070 Ti PTX (**`1,051.9 MiB` VRAM, `186.4–187.3 tok/s`, zero Python / zero PyTorch / zero `llama.cpp`**) on 3 brand-new unseen 10–16 node contracts (**3/3 solved on Attempt 1/3**):
+
+| Unseen Contract (`noema ai-synth`, Pure Rust + RTX PTX) | Formal Gate | Decode Rate | Synth+SAT | Emitted `.nma` → `.wasm` | Live V8 Check |
+|---|---|---:|---:|---|---|
+| `select((a*7+42) > b, clamp(a*7+42, b, c), 0)` *(Qwen emitted `(a<<3)-a`!)* | Verified 2K (Attempt 1/3) | **187.3 tok/s** | 2.51s | `44 B` `.nma` → `140 B` `.wasm` (`100 B` x86) | `150`, `0` **EXACT** |
+| `((a / 13) + 77) ^ ((a << 7) \| (a >> 57))` *(E-Graph lowered to `mulhi_u` + `rol`!)* | **SAT PROVED ($2^{64}$)** (1/3) | **186.4 tok/s** | 1.56s | `45 B` `.nma` → `222 B` `.wasm` (`87 B` x86) | `166577` **EXACT** |
+| `clamp((rol(a ^ b, 13) * 5 + c) ^ (a >> 7), -100, 250)` *(16 SSA nodes!)* | **SAT PROVED ($2^{192}$)** (1/3) | **186.5 tok/s** | 1.73s | `52 B` `.nma` → `151 B` `.wasm` (`117 B` x86) | `250` **EXACT** |
+
+- **Ready-to-Run Training & Export Recipes:** See [`training/README.md`](training/README.md), [`training/train_qwen_noema.py`](training/train_qwen_noema.py), and [`training/export_noema_gguf.py`](training/export_noema_gguf.py).
 
 ---
 
@@ -142,10 +152,13 @@ Upgraded with 2-parent elite crossover, targeted single-step operand mutation, a
 Requirements: Rust toolchain (`cargo` / `rustc`). **Zero external crates.** Optional NVIDIA (`nvcuda.dll` / `libcuda.so.1`) or Vulkan (`vulkan-1.dll` / `libvulkan.so.1`) GPU driver for live GPU acceleration.
 
 ```bash
-# 1. Run all 32 tests (SAT equivalence & overflow, RLVR/TokenIR, GGUF Q4/Q8 GQA, Tensor Core fusion, Wasm, Pipeline, 9-tool MCP, ARM64 NEON, Vulkan SPIR-V)
+# 1. Run all 33 tests (SAT equivalence & overflow, Qwen2 ChatML/RLVR, GGUF Q4/Q8 GQA, Tensor Core fusion, Wasm, Pipeline, 10-tool MCP, ARM64 NEON, Vulkan SPIR-V)
 cargo test --release
 
-# 2. Generate SAT-verified SFT + multi-turn debug examples, benchmark RLVR scorer & compile Token IR directly!
+# 2. Self-hosting neural-symbolic synthesis (zero Python! runs exported Qwen GGUF on RTX PTX -> SAT proof -> .nma + .wasm!)
+./target/release/noema ai-synth examples/masked_blend.nmac --model noema-qwen-1.5b-q4_0.gguf -o artifacts/ai_blend.nma --wasm artifacts/ai_blend.wasm
+
+# 3. Generate SAT-verified SFT + multi-turn debug examples, benchmark RLVR scorer & compile Token IR directly!
 ./target/release/noema dataset-gen -n 5000 -o artifacts/noema_sft.jsonl
 ./target/release/noema compile-ir "<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>" -o artifacts/from_ir.nma
 PYTHONPATH=python python training/train_qwen_noema.py --dry-run --count 2000
@@ -183,13 +196,13 @@ PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract 
 
 | Module | Responsibility |
 |---|---|
-| `src/ai_train.rs`, `python/noema/rlvr.py`, `training/` | Bijective `NoemaTokenIR`, multi-core SAT-verified ChatML dataset generator (`noema dataset-gen`, `206 examples/sec`), parallel persistent RLVR/GRPO reward server (`noema score-batch`, `101 SAT rollouts/sec`), and `Qwen2.5-3B` / `Qwen4-35B-A3B` SFT + GRPO recipes. |
-| `src/gguf.rs` | Zero-dependency **GGUF v2/v3** parser/writer (10 GGML quant types), SentencePiece & GPT-2 byte-level BPE tokenizer, GQA, NeoX/Llama RoPE, `top-p` sampler, multi-core CPU & 7 native VRAM-resident PTX kernels (`noema chat`). |
+| `src/ai_train.rs`, `python/noema/rlvr.py`, `training/` | Bijective `NoemaTokenIR`, multi-core SAT-verified ChatML dataset generator (`noema dataset-gen`, `249 examples/sec`), parallel persistent RLVR/GRPO reward server (`noema score-batch`, `101 SAT rollouts/sec`), self-hosting `noema ai-synth` engine, LoRA→GGUF exporter (`export_noema_gguf.py`), and `Qwen2.5` / `Qwen4-35B-A3B` SFT + GRPO recipes. |
+| `src/gguf.rs` | Zero-dependency **GGUF v2/v3** parser/writer (10 GGML quant types), SentencePiece & Qwen2/GPT-2 byte-level BPE tokenizer (with ChatML special tokens & single-digit splitting), GQA, NeoX/Llama RoPE, fast prefill-only KV path, `top-p` sampler, multi-core CPU & 7 native VRAM-resident PTX kernels (`noema chat` & `noema ai-synth`). |
 | `src/autotune.rs` | Autonomous hardware GPU Auto-Tuner benchmarking `dp4a`, `TC-v1`, `TC-V2`, `W4A8`, and `.nma` epilogue-fused Tensor Cores via live CUDA events & persisting plans in `MerkleCache` (`noema autotune`). |
 | `src/wasm.rs` | Zero-dependency binary **WebAssembly 1.0 (`.wasm`)** compiler (`Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, `ArrayMapF32`) + built-in binary Wasm 1.0 decoder & stack-machine verifier (`noema wasm`). |
 | `src/pipeline.rs` | Multi-stage zero-allocation pipeline deforestation (`MapI64* → FilterI64* → FoldI64`, `MapF32* → FFma`) with Triple Formal Verification Gate (`noema pipeline`). |
 | `src/sat.rs` & `src/verifier.rs` | Structural AIG gate-hashed **64-bit CDCL SAT prover** for both full-domain equivalence ($2^{192}$) **and** bounded `NoSignedOverflow` range proofs (`prove_no_signed_overflow`), Knuth 0-1 Principle verifier, and `MemorySafetyContract`. |
-| `src/mcp.rs` & `examples/mcp_config.json` | Zero-dependency native JSON-RPC 2.0 **MCP (`2024-11-05`)** stdio server exposing **9 tools** (`noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, `noema_compile_target`, `noema_eval_nma`, `noema_gpu_synth`, `noema_autotune`, `noema_score_rlvr`). |
+| `src/mcp.rs` & `examples/mcp_config.json` | Zero-dependency native JSON-RPC 2.0 **MCP (`2024-11-05`)** stdio server exposing **10 tools** (`noema_hw_info`, `noema_synth`, `noema_verify`, `noema_inspect`, `noema_compile_target`, `noema_eval_nma`, `noema_gpu_synth`, `noema_autotune`, `noema_score_rlvr`, `noema_ai_synth`). |
 | `src/gpu_synth.rs` | Warp-coherent GPU-parallel `.nma` bytecode VM & 2-parent crossover evolutionary synthesizer (**6/6 SAT PROVED**, **2.90B** prefix programs/sec on RTX 4070 Ti). |
 | `src/cuda_rt.rs` & `src/gpu_ptx.rs` | Zero-dep CUDA Driver API (`nvcuda.dll` / `libcuda.so.1`) + PTX 7.8 compiler (`ArrayFold`, `ByteScan`, `DotI8`, `ArrayMapF32`, `dp4a`, `cp.async` Tensor Cores + general `.nma` epilogue fusion, `W4A8`). |
 | `src/spirv.rs` & `src/vulkan_rt.rs` | Zero-dep Khronos **Vulkan SPIR-V 1.0** compute shader compiler (`ArrayMapF32`, `ArrayFold`, `GemmI8`) + live `vulkan-1.dll` / `libvulkan.so.1` runtime. |

@@ -1,4 +1,4 @@
-# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.7)
+# NOEMA Binary Format & Contract Specification (`SPEC.md` v0.8)
 
 This document formally specifies the **`.nma`** non-text binary program wire format, the **128-bit Merkle content addressing** scheme, the **`.nmap`** neural policy weight format, and the **`.nmac`** Boundary Contract DSL.
 
@@ -126,5 +126,6 @@ Because `.nma` encodes pure, UB-free mathematical DAGs decoupled from execution 
 
 - **Bijective `NoemaTokenIR` (`<nma>...</nma>`):** Compact 0-indexed SSA serialization (`a<arity>; v0; ...; <op> <idx...>`) that round-trips losslessly to exact `.nma` 128-bit Merkle root hashes without syntax overhead or variable names.
 - **Persistent Batch RLVR Protocol (`noema score-batch`):** Accepts newline-delimited JSON objects or JSON arrays (`[{"contract":"...","candidate":"...","bounds":[[lo,hi]]}]`), evaluates all rollouts in parallel across host CPU cores via `std::thread::scope`, and emits structured JSON rewards combining parse validity (`+0.10`), continuous 64-vector fuzz accuracy (`+0.30`), 64-bit CDCL SAT proof (`+1.00`), SAT `NoSignedOverflow` domain safety (`+0.15`), native x86-64/ARM64/Wasm code-size efficiency (`+0.35`), and exact 64-bit failing counterexamples.
-- **9th MCP Tool (`noema_score_rlvr`):** Exposes the exact same SAT + counterexample + hardware reward scorer live to any MCP-connected LLM agent.
+- **9th & 10th MCP Tools (`noema_score_rlvr`, `noema_ai_synth`):** Exposes both the parallel RLVR/GRPO SAT+hardware reward scorer and the zero-Python self-hosting neural-symbolic GGUF synthesizer live to any MCP-connected AI agent.
+- **Self-Hosting Neural-Symbolic Synthesis (`noema ai-synth`, v0.8):** Loads a NOEMA-trained Qwen2/Llama GGUF v3 model directly into VRAM via NOEMA's zero-dep PTX kernels (supporting ChatML special tokens, Qwen2 single-digit BPE splitting, Q/K/V biases, NeoX RoPE, and prefill-only KV-cache updates), generates `<nma>...</nma>`, runs 64-bit CDCL SAT equivalence with incremental KV-cached counterexample self-repair, applies deterministic E-Graph lowering (`udiv -> mulhiu`, `rol`, `andn`), and compiles straight to `.nma` / `.wasm` / native bare metal.
 

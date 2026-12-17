@@ -9,7 +9,7 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use crate::ai_train::score_rlvr_candidate;
+use crate::ai_train::{neural_synthesize_contract, score_rlvr_candidate};
 use crate::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
 use crate::autotune::run_gpu_autotuner;
 use crate::codec::{decode_program, encode_program};
@@ -882,6 +882,46 @@ fn tool_score_rlvr(args: &JsonValue) -> Result<String, String> {
     Ok(score.to_json().to_json_string())
 }
 
+fn tool_ai_synth(args: &JsonValue) -> Result<String, String> {
+    let contract_text = args
+        .get("contract_text")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required 'contract_text' (.nmac contract)")?;
+    let model_path = args
+        .get("model_path")
+        .and_then(|v| v.as_str())
+        .ok_or("missing required 'model_path' (path to NOEMA-trained Qwen .gguf)")?;
+    let max_retries = args
+        .get("max_retries")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(3)
+        .clamp(1, 5) as usize;
+    let rep = neural_synthesize_contract(Path::new(model_path), contract_text, max_retries, false)?;
+    let bytes = encode_program(&rep.program);
+    Ok(format!(
+        "NOEMA Self-Hosting Neural-Symbolic Synthesis Succeeded\n\
+         - Device       : {}\n\
+         - Neural IR    : {}\n\
+         - Formal Proof : {} (attempts={}/{max_retries})\n\
+         - Merkle Hash  : {}\n\
+         - Performance  : synth+SAT={:.1} ms ({} toks @ {:.1} tok/s)\n\
+         - Native Sizes : x86-64={} B, ARM64={} B, Wasm={} B\n\
+         - .nma Hex     : {}",
+        rep.device_label,
+        rep.raw_ir,
+        rep.proof_label,
+        rep.attempts_used,
+        rep.program.root_hash().short_hex(),
+        rep.synth_ms,
+        rep.total_tokens_generated,
+        rep.decode_tok_per_sec,
+        rep.x86_bytes,
+        rep.arm64_bytes,
+        rep.wasm_bytes,
+        hex_encode(&bytes)
+    ))
+}
+
 fn tool_definitions() -> JsonValue {
     let str_prop = |desc: &str| {
         JsonValue::obj(vec![
@@ -1120,6 +1160,37 @@ fn tool_definitions() -> JsonValue {
                 ]),
             ),
         ]),
+        JsonValue::obj(vec![
+            ("name", JsonValue::Str("noema_ai_synth".into())),
+            (
+                "description",
+                JsonValue::Str(
+                    "Self-hosting neural-symbolic synthesis: run a local NOEMA-trained Qwen GGUF model natively on GPU PTX/CPU to synthesize a .nma graph from a .nmac contract, prove equivalence via 64-bit CDCL SAT with automatic KV-cached counterexample repair, and E-Graph superoptimize."
+                        .into(),
+                ),
+            ),
+            (
+                "inputSchema",
+                JsonValue::obj(vec![
+                    ("type", JsonValue::Str("object".into())),
+                    (
+                        "properties",
+                        JsonValue::obj(vec![
+                            ("contract_text", str_prop("Boundary contract (.nmac syntax)")),
+                            ("model_path", str_prop("Path to NOEMA-trained Qwen .gguf file")),
+                            ("max_retries", int_prop("Max SAT counterexample self-repair turns (1..5, default 3)")),
+                        ]),
+                    ),
+                    (
+                        "required",
+                        JsonValue::Array(vec![
+                            JsonValue::Str("contract_text".into()),
+                            JsonValue::Str("model_path".into()),
+                        ]),
+                    ),
+                ]),
+            ),
+        ]),
     ])
 }
 
@@ -1208,6 +1279,7 @@ pub fn handle_jsonrpc_line(line: &str) -> Option<String> {
                 "noema_gpu_synth" => tool_gpu_synth(&args),
                 "noema_autotune" => tool_autotune(),
                 "noema_score_rlvr" => tool_score_rlvr(&args),
+                "noema_ai_synth" => tool_ai_synth(&args),
                 other => return Some(jsonrpc_err(id, -32602, &format!("Unknown tool '{other}'"))),
             };
             let (text, is_err) = match outcome {

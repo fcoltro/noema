@@ -825,7 +825,127 @@ impl GgufTokenizer {
         })
     }
 
-    /// Encode UTF-8 text into model token IDs using SentencePiece or GPT-2 BPE.
+    /// Check if `id` is an EOS / chat-turn stop token (`eos_id`, `<|im_end|>`, `<|endoftext|>`, `</s>`).
+    pub fn is_stop_token(&self, id: usize) -> bool {
+        if id == self.eos_id {
+            return true;
+        }
+        matches!(
+            self.vocab.get(id).map(|s| s.as_str()),
+            Some("<|im_end|>" | "<|endoftext|>" | "<|eot_id|>" | "</s>")
+        )
+    }
+
+    /// Encode a single plain-text chunk via byte-level GPT-2 BPE with merge-rank priority.
+    fn encode_bpe_chunk(&self, chunk: &str, out: &mut Vec<usize>) {
+        if chunk.is_empty() {
+            return;
+        }
+        let mut syms: Vec<String> = chunk
+            .as_bytes()
+            .iter()
+            .map(|&b| self.gpt2_b2u[b as usize].to_string())
+            .collect();
+        loop {
+            let mut best_rank = usize::MAX;
+            let mut best_idx = None;
+            for i in 0..syms.len().saturating_sub(1) {
+                if let Some(&rank) = self.merges.get(&(syms[i].clone(), syms[i + 1].clone())) {
+                    if rank < best_rank {
+                        best_rank = rank;
+                        best_idx = Some(i);
+                    }
+                }
+            }
+            let Some(idx) = best_idx else { break };
+            let merged = format!("{}{}", syms[idx], syms[idx + 1]);
+            syms[idx] = merged;
+            syms.remove(idx + 1);
+        }
+        for s in syms {
+            if let Some(&id) = self.token_to_id.get(&s) {
+                out.push(id);
+            }
+        }
+    }
+
+    /// Qwen2 / GPT-2 pre-tokenizer: splits digits individually (`0`..`9`), isolates newlines,
+    /// and keeps a single leading space attached to letters/punctuation (matching Qwen2 BPE!).
+    fn split_gpt2_chunks<'a>(&self, text: &'a str) -> Vec<&'a str> {
+        let bytes = text.as_bytes();
+        let n = bytes.len();
+        let mut chunks = Vec::new();
+        let mut i = 0;
+        while i < n {
+            let b = bytes[i];
+            if b.is_ascii_digit() {
+                chunks.push(&text[i..i + 1]);
+                i += 1;
+                continue;
+            }
+            if b == b'\r' || b == b'\n' {
+                let start = i;
+                while i < n && (bytes[i] == b'\r' || bytes[i] == b'\n') {
+                    i += 1;
+                }
+                chunks.push(&text[start..i]);
+                continue;
+            }
+            if b == b' ' && i + 1 < n {
+                let next = bytes[i + 1];
+                if next.is_ascii_alphabetic() || next >= 0x80 {
+                    let start = i;
+                    i += 1;
+                    while i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
+                        i += 1;
+                    }
+                    chunks.push(&text[start..i]);
+                    continue;
+                } else if !next.is_ascii_whitespace() && !next.is_ascii_digit() {
+                    let start = i;
+                    i += 1;
+                    while i < n
+                        && !bytes[i].is_ascii_whitespace()
+                        && !bytes[i].is_ascii_alphanumeric()
+                        && bytes[i] < 0x80
+                    {
+                        i += 1;
+                    }
+                    chunks.push(&text[start..i]);
+                    continue;
+                }
+            }
+            if b.is_ascii_alphabetic() || b >= 0x80 {
+                let start = i;
+                while i < n && (bytes[i].is_ascii_alphabetic() || bytes[i] >= 0x80) {
+                    i += 1;
+                }
+                chunks.push(&text[start..i]);
+                continue;
+            }
+            if b == b' ' || b == b'\t' {
+                let start = i;
+                while i < n && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                    i += 1;
+                }
+                chunks.push(&text[start..i]);
+                continue;
+            }
+            let start = i;
+            while i < n
+                && !bytes[i].is_ascii_whitespace()
+                && !bytes[i].is_ascii_alphanumeric()
+                && bytes[i] < 0x80
+            {
+                i += 1;
+            }
+            chunks.push(&text[start..i]);
+        }
+        chunks
+    }
+
+    /// Encode UTF-8 text into model token IDs using SentencePiece or GPT-2/Qwen2 BPE
+    /// with full special-token recognition (`<|im_start|>`, `<|im_end|>`, `<|endoftext|>`, etc.).
     pub fn encode(&self, text: &str, prepend_bos: bool) -> Vec<usize> {
         let mut out = Vec::new();
         if prepend_bos && self.add_bos && self.bos_id < self.vocab.len() {
@@ -835,31 +955,47 @@ impl GgufTokenizer {
             return out;
         }
         if self.is_gpt2_bpe {
-            // Byte-level GPT-2 BPE with merge-rank priority
-            let mut syms: Vec<String> = text
-                .as_bytes()
+            const SPECIALS: &[&str] = &[
+                "<|im_start|>",
+                "<|im_end|>",
+                "<|endoftext|>",
+                "<|eot_id|>",
+                "<|begin_of_text|>",
+                "<|fim_prefix|>",
+                "<|fim_middle|>",
+                "<|fim_suffix|>",
+            ];
+            let active_specials: Vec<(&str, usize)> = SPECIALS
                 .iter()
-                .map(|&b| self.gpt2_b2u[b as usize].to_string())
+                .filter_map(|&s| self.token_to_id.get(s).map(|&id| (s, id)))
                 .collect();
-            loop {
-                let mut best_rank = usize::MAX;
-                let mut best_idx = None;
-                for i in 0..syms.len().saturating_sub(1) {
-                    if let Some(&rank) = self.merges.get(&(syms[i].clone(), syms[i + 1].clone())) {
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best_idx = Some(i);
+
+            let mut rest = text;
+            while !rest.is_empty() {
+                let mut earliest: Option<(usize, &str, usize)> = None;
+                for &(sp, id) in &active_specials {
+                    if let Some(pos) = rest.find(sp) {
+                        if earliest.map_or(true, |(ep, _, _)| pos < ep) {
+                            earliest = Some((pos, sp, id));
                         }
                     }
                 }
-                let Some(idx) = best_idx else { break };
-                let merged = format!("{}{}", syms[idx], syms[idx + 1]);
-                syms[idx] = merged;
-                syms.remove(idx + 1);
-            }
-            for s in syms {
-                if let Some(&id) = self.token_to_id.get(&s) {
-                    out.push(id);
+                match earliest {
+                    Some((pos, sp, id)) => {
+                        if pos > 0 {
+                            for chunk in self.split_gpt2_chunks(&rest[..pos]) {
+                                self.encode_bpe_chunk(chunk, &mut out);
+                            }
+                        }
+                        out.push(id);
+                        rest = &rest[pos + sp.len()..];
+                    }
+                    None => {
+                        for chunk in self.split_gpt2_chunks(rest) {
+                            self.encode_bpe_chunk(chunk, &mut out);
+                        }
+                        break;
+                    }
                 }
             }
         } else {
@@ -1352,6 +1488,55 @@ impl<'a> CpuGgufRunner<'a> {
         let mut logits = vec![0.0f32; c.vocab_size];
         cpu_gemv_quant(&self.model.lm_head, &xb, None, &mut logits, false);
         logits
+    }
+
+    /// Generate a completion on CPU starting at KV position `start_pos`.
+    pub fn generate_from_tokens(
+        &mut self,
+        prompt_tokens: &[usize],
+        start_pos: usize,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        stop_substr: Option<&str>,
+        rng: &mut Rng64,
+    ) -> Result<(String, usize, usize, f64), String> {
+        if prompt_tokens.is_empty() {
+            return Err("empty prompt tokens".into());
+        }
+        let max_seq = self.model.cfg.max_seq_len;
+        let mut pos = start_pos;
+        let mut logits = Vec::new();
+        for &tok in prompt_tokens {
+            if pos >= max_seq {
+                return Err(format!("prompt exceeds max_seq_len={max_seq}"));
+            }
+            logits = self.forward_token(tok, pos);
+            pos += 1;
+        }
+        let t_gen = Instant::now();
+        let mut out_text = String::new();
+        let mut generated = 0usize;
+        for _ in 0..max_new_tokens {
+            if pos >= max_seq {
+                break;
+            }
+            let next_tok = sample_top_p(&logits, temperature, top_p, rng);
+            if self.model.tokenizer.is_stop_token(next_tok) {
+                break;
+            }
+            let piece = self.model.tokenizer.decode_token(next_tok);
+            out_text.push_str(&piece);
+            generated += 1;
+            if let Some(sub) = stop_substr {
+                if out_text.contains(sub) {
+                    break;
+                }
+            }
+            logits = self.forward_token(next_tok, pos);
+            pos += 1;
+        }
+        Ok((out_text, generated, pos, t_gen.elapsed().as_secs_f64().max(1e-6)))
     }
 }
 
@@ -2254,7 +2439,9 @@ impl<'a> GpuGgufRunner<'a> {
         }
     }
 
-    pub fn forward_token(&self, token: usize, pos: usize) -> Result<Vec<f32>, String> {
+    /// Run all transformer layers to update the VRAM KV-cache for `token` at `pos`.
+    /// When `compute_logits` is false (prompt prefill!), skips final RMSNorm, LM Head, and DtoH copy!
+    pub fn forward_token_ex(&self, token: usize, pos: usize, compute_logits: bool) -> Result<Option<Vec<f32>>, String> {
         let c = &self.model.cfg;
         let emb = &self.model.token_emb[token * c.dim..(token + 1) * c.dim];
         self.rt.copy_htod(&self.d_x, emb)?;
@@ -2266,7 +2453,6 @@ impl<'a> GpuGgufRunner<'a> {
         let rope_pairs = (c.n_heads * (c.head_dim / 2)) as u32;
 
         for l in &self.layers {
-            // 1. Attention RMSNorm
             {
                 let (mut px, mut pw, mut po, mut pd, mut pe) =
                     (self.d_x.ptr, l.rms_att.ptr, self.d_xb.ptr, c.dim as u32, c.rms_eps);
@@ -2279,12 +2465,10 @@ impl<'a> GpuGgufRunner<'a> {
                 ];
                 self.k_rms.launch(1, 256, ptr::null_mut(), &mut args)?;
             }
-            // 2. Q, K, V projections
             self.launch_gemv(&l.wq, self.d_xb.ptr, l.bq.as_ref().map(|b| b.ptr).unwrap_or(0), self.d_q.ptr, 0)?;
             self.launch_gemv(&l.wk, self.d_xb.ptr, l.bk.as_ref().map(|b| b.ptr).unwrap_or(0), self.d_k.ptr, 0)?;
             self.launch_gemv(&l.wv, self.d_xb.ptr, l.bv.as_ref().map(|b| b.ptr).unwrap_or(0), self.d_v.ptr, 0)?;
 
-            // 3. RoPE + KV-cache store
             {
                 let (mut pq, mut pk, mut pv, mut pkc, mut pvc) =
                     (self.d_q.ptr, self.d_k.ptr, self.d_v.ptr, l.k_cache.ptr, l.v_cache.ptr);
@@ -2307,7 +2491,6 @@ impl<'a> GpuGgufRunner<'a> {
                 self.k_rope.launch(grid, 128, ptr::null_mut(), &mut args)?;
             }
 
-            // 4. Multi-Head GQA Causal Attention
             {
                 let (mut pq, mut pkc, mut pvc, mut po) =
                     (self.d_q.ptr, l.k_cache.ptr, l.v_cache.ptr, self.d_att.ptr);
@@ -2326,10 +2509,8 @@ impl<'a> GpuGgufRunner<'a> {
                 self.k_attn.launch(c.n_heads as u32, 128, ptr::null_mut(), &mut args)?;
             }
 
-            // 5. Output projection + fused residual add
             self.launch_gemv(&l.wo, self.d_att.ptr, 0, self.d_x.ptr, 1)?;
 
-            // 6. FFN RMSNorm + SwiGLU + fused residual add
             {
                 let (mut px, mut pw, mut po, mut pd, mut pe) =
                     (self.d_x.ptr, l.rms_ffn.ptr, self.d_xb.ptr, c.dim as u32, c.rms_eps);
@@ -2357,7 +2538,10 @@ impl<'a> GpuGgufRunner<'a> {
             self.launch_gemv(&l.w_down, self.d_gate.ptr, 0, self.d_x.ptr, 1)?;
         }
 
-        // Final RMSNorm + LM Head
+        if !compute_logits {
+            return Ok(None);
+        }
+
         {
             let (mut px, mut pw, mut po, mut pd, mut pe) =
                 (self.d_x.ptr, self.rms_final.ptr, self.d_xb.ptr, c.dim as u32, c.rms_eps);
@@ -2375,7 +2559,66 @@ impl<'a> GpuGgufRunner<'a> {
 
         let mut logits = vec![0.0f32; c.vocab_size];
         self.rt.copy_dtoh(&mut logits, &self.d_logits)?;
-        Ok(logits)
+        Ok(Some(logits))
+    }
+
+    pub fn forward_token(&self, token: usize, pos: usize) -> Result<Vec<f32>, String> {
+        Ok(self.forward_token_ex(token, pos, true)?.unwrap())
+    }
+
+    /// Generate a completion from `prompt_tokens` starting at KV position `start_pos`.
+    /// Returns `(generated_text, generated_token_count, new_pos, decode_seconds)`.
+    pub fn generate_from_tokens(
+        &self,
+        prompt_tokens: &[usize],
+        start_pos: usize,
+        max_new_tokens: usize,
+        temperature: f32,
+        top_p: f32,
+        stop_substr: Option<&str>,
+        rng: &mut Rng64,
+    ) -> Result<(String, usize, usize, f64), String> {
+        if prompt_tokens.is_empty() {
+            return Err("empty prompt tokens".into());
+        }
+        let max_seq = self.model.cfg.max_seq_len;
+        let mut pos = start_pos;
+        let last_i = prompt_tokens.len() - 1;
+        let mut logits = Vec::new();
+        for (i, &tok) in prompt_tokens.iter().enumerate() {
+            if pos >= max_seq {
+                return Err(format!("prompt exceeds max_seq_len={max_seq}"));
+            }
+            if i < last_i {
+                let _ = self.forward_token_ex(tok, pos, false)?;
+            } else {
+                logits = self.forward_token(tok, pos)?;
+            }
+            pos += 1;
+        }
+        let t_gen = Instant::now();
+        let mut out_text = String::new();
+        let mut generated = 0usize;
+        for _ in 0..max_new_tokens {
+            if pos >= max_seq {
+                break;
+            }
+            let next_tok = sample_top_p(&logits, temperature, top_p, rng);
+            if self.model.tokenizer.is_stop_token(next_tok) {
+                break;
+            }
+            let piece = self.model.tokenizer.decode_token(next_tok);
+            out_text.push_str(&piece);
+            generated += 1;
+            if let Some(sub) = stop_substr {
+                if out_text.contains(sub) {
+                    break;
+                }
+            }
+            logits = self.forward_token(next_tok, pos)?;
+            pos += 1;
+        }
+        Ok((out_text, generated, pos, t_gen.elapsed().as_secs_f64().max(1e-6)))
     }
 }
 
@@ -2473,8 +2716,13 @@ pub fn run_gguf_chat(
 
         let mut logits = Vec::new();
         let mut pos = 0usize;
-        for &tok in &prompt_tokens {
-            logits = gpu.forward_token(tok, pos)?;
+        let last_p = prompt_tokens.len() - 1;
+        for (i, &tok) in prompt_tokens.iter().enumerate() {
+            if i < last_p {
+                let _ = gpu.forward_token_ex(tok, pos, false)?;
+            } else {
+                logits = gpu.forward_token(tok, pos)?;
+            }
             pos += 1;
         }
         let t_gen = Instant::now();
@@ -2484,7 +2732,7 @@ pub fn run_gguf_chat(
                 break;
             }
             let next_tok = sample_top_p(&logits, temperature, top_p, &mut rng);
-            if next_tok == model.tokenizer.eos_id {
+            if model.tokenizer.is_stop_token(next_tok) {
                 break;
             }
             print!("{}", model.tokenizer.decode_token(next_tok));
@@ -2514,7 +2762,7 @@ pub fn run_gguf_chat(
                 break;
             }
             let next_tok = sample_top_p(&logits, temperature, top_p, &mut rng);
-            if next_tok == model.tokenizer.eos_id {
+            if model.tokenizer.is_stop_token(next_tok) {
                 break;
             }
             print!("{}", model.tokenizer.decode_token(next_tok));

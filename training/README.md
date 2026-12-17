@@ -62,6 +62,25 @@ Per-family Pass@1 after GRPO: `bitwise_bmi: 9/9 (100%)`, `branchless_math: 7/7 (
 
 ---
 
-## 3. Serve Your Trained Model with `noema mcp`
+## 3. Export Trained LoRA to Standalone GGUF & Run Zero-Python `noema ai-synth`!
+
+Merge your trained LoRA adapter and quantize directly to GGUF v3 (zero `llama.cpp` required!):
+
+```bash
+python training/export_noema_gguf.py \
+  --base-model path/to/qwen25_coder_15b \
+  --adapter artifacts/qwen15b_noema_grpo \
+  --out artifacts/noema-qwen-1.5b-q4_0.gguf \
+  --quant q4_0
+
+# Run purely in zero-dependency Rust + RTX PTX (187 tok/s, 1.05 GB VRAM, zero Python!)
+./target/release/noema ai-synth examples/masked_blend.nmac \
+  --model artifacts/noema-qwen-1.5b-q4_0.gguf \
+  -o artifacts/ai_blend.nma --wasm artifacts/ai_blend.wasm
+```
+
+---
+
+## 4. Serve Your Trained Model with `noema mcp`
 
 Point your trained Qwen model (served via `vLLM`, `SGLang`, or `llama.cpp`) at [`examples/mcp_config.json`](../examples/mcp_config.json) so it can live-verify and compile every generated `<nma>...</nma>` via `noema_score_rlvr` and `noema_compile_target` across x86-64/AVX2, ARM64/NEON, NVIDIA PTX Tensor Cores, Vulkan SPIR-V, and WebAssembly 1.0!

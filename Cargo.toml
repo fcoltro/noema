@@ -1,13 +1,13 @@
 [package]
 name = "noema"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/fcoltro/noema"
 keywords = ["compiler", "jit", "egraph", "sat", "gpu"]
 categories = ["compilers", "development-tools", "science"]
-description = "NOEMA: Zero-dependency Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph Superoptimizer, RLVR/GRPO LLM Training & Verification Factory, GGUF LLM Engine, 9-Tool MCP Server & 5-Target Bare-Metal Compiler"
+description = "NOEMA: Zero-dependency Self-Hosting Neural-Symbolic Post-Human Binary Graph Language, CDCL SAT Prover, E-Graph Superoptimizer, Native GGUF Qwen/Llama PTX Engine, RLVR/GRPO Factory, 10-Tool MCP Server & 5-Target Bare-Metal Compiler"
 
 [profile.release]
 opt-level = 3
