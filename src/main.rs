@@ -908,6 +908,35 @@ fn cmd_arm64(nma_path: &str, out_obj: Option<&str>, macho: bool) -> Result<(), S
     Ok(())
 }
 
+fn cmd_compile_ir(ir_arg: &str, out_path: &str, optimize: bool) -> Result<(), String> {
+    let raw_ir = if Path::new(ir_arg).exists() {
+        fs::read_to_string(ir_arg).map_err(|e| format!("read '{ir_arg}' failed: {e}"))?
+    } else {
+        ir_arg.to_string()
+    };
+    let g = noema::ai_train::parse_token_ir(&raw_ir)?;
+    let final_g = if optimize {
+        superoptimize(&g, CostModel::default()).0
+    } else {
+        g
+    };
+    let prog = Program::scalar(final_g);
+    let bytes = encode_program(&prog);
+    if let Some(parent) = Path::new(out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(out_path, &bytes).map_err(|e| format!("write '{out_path}' failed: {e}"))?;
+    println!(
+        "Compiled NOEMA Token IR -> `{out_path}` ({} bytes, {} nodes, Merkle={})",
+        bytes.len(),
+        prog.graph.nodes.len(),
+        prog.root_hash()
+    );
+    Ok(())
+}
+
 fn cmd_wasm(nma_path: &str, out_wasm: &str, export_name: &str) -> Result<(), String> {
     let data = fs::read(nma_path).map_err(|e| format!("failed reading {nma_path}: {e}"))?;
     let prog = decode_program(&data).map_err(|e| format!("failed decoding {nma_path}: {e}"))?;
@@ -1243,6 +1272,26 @@ fn main() {
         Some("score-batch") => {
             noema::ai_train::run_score_batch_stdio().map_err(|e| format!("score-batch I/O error: {e}"))
         }
+        Some("compile-ir") => match args.get(2) {
+            Some(ir_arg) => {
+                let mut out_path = "out.nma";
+                let mut optimize = true;
+                let mut i = 3;
+                while i < args.len() {
+                    if args[i] == "-o" || args[i] == "--out" {
+                        i += 1;
+                        if let Some(v) = args.get(i) {
+                            out_path = v.as_str();
+                        }
+                    } else if args[i] == "--no-opt" {
+                        optimize = false;
+                    }
+                    i += 1;
+                }
+                cmd_compile_ir(ir_arg, out_path, optimize)
+            }
+            None => Err("Usage: noema compile-ir \"<nma>...</nma>\" [-o out.nma] [--no-opt]".into()),
+        },
         Some("gpu-synth") => {
             run_gpu_synth_showcase();
             Ok(())

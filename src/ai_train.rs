@@ -592,8 +592,13 @@ pub fn score_rlvr_candidate(
         }
     }
 
-    // 4. Bare-metal native codegen size & algorithmic compactness bonus (ONLY if formally verified!)
-    let prog = Program::scalar(cand.clone());
+    // 4. Bare-metal native codegen size (after deterministic E-Graph lowering, e.g. udiv -> mulhiu!)
+    let lowered_cand = if sat_proved {
+        superoptimize(&cand, CostModel::default()).0
+    } else {
+        cand.clone()
+    };
+    let prog = Program::scalar(lowered_cand);
     let x86_bytes = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
     let arm64_bytes = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
     let wasm_bytes = compile_program_wasm(&prog, "k").map(|w| w.len()).unwrap_or(0);
@@ -1114,8 +1119,18 @@ fn generate_worker_shard(
             continue;
         };
         let ref_compact = ref_graph.compact();
-        let (opt_raw, _eg) = superoptimize(&ref_compact, CostModel::default());
-        let opt_g = opt_raw.compact();
+        // Clean division of labor: keep semantic `udiv`/`urem` in LLM targets so the neural net
+        // generalizes cleanly instead of memorizing 19-digit Granlund-Montgomery magic constants;
+        // NOEMA's deterministic E-Graph lowers `udiv`/`urem` -> `mulhiu` automatically at compile time!
+        let has_div = ref_compact
+            .nodes
+            .iter()
+            .any(|op| matches!(op, Op::UDiv(_, _) | Op::URem(_, _)));
+        let opt_g = if has_div {
+            ref_compact.clone()
+        } else {
+            superoptimize(&ref_compact, CostModel::default()).0.compact()
+        };
 
         let root_h = opt_g.root_hash();
         if !local_seen.insert(root_h) {
@@ -1206,7 +1221,8 @@ fn generate_worker_shard(
         let rust_chars = rust_equiv.len();
         let noema_chars = token_ir.len();
 
-        let prog = Program::scalar(opt_g.clone());
+        let lowered_for_size = superoptimize(&opt_g, CostModel::default()).0;
+        let prog = Program::scalar(lowered_for_size);
         let x86_b = compile_program(&prog, false).map(|j| j.bytes.len()).unwrap_or(0);
         let arm_b = compile_program_arm64(&prog, false).map(|a| a.to_bytes().len()).unwrap_or(0);
         let wasm_b = compile_program_wasm(&prog, "k").map(|b| b.len()).unwrap_or(0);

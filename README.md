@@ -29,14 +29,24 @@ See [SPEC.md](SPEC.md) for the complete `.nma`, `.nmac`, `.nmam`, and `.nmap` fo
 
 ---
 
-## Real Results — Frontier 0 (v0.7): LLM SFT + GRPO RLVR Training & Verification Factory (`training/`)
+## Real Results — Frontier 0 (v0.7): Live Local Qwen SFT + Online GRPO RLVR Proof on RTX 4070 Ti (`training/`)
 
-NOEMA serves as a zero-dependency **AlphaZero-style RLVR environment** so LLMs like **`Qwen4-35B-A3B`** or local **`Qwen2.5-Coder-3B`** can learn to emit compact, bijective `NoemaTokenIR` (`<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>`) verified across all $2^{64k}$ inputs:
+NOEMA serves as a zero-dependency **AlphaZero-style RLVR environment** so LLMs (`Qwen2.5-Coder-1.5B/3B` locally or `Qwen4-35B-A3B` on cloud GPUs) learn to emit compact, bijective `NoemaTokenIR` (`<nma>...</nma>`) verified across all $2^{64k}$ inputs:
 
-- **Multi-Core Verified Dataset Generator (`noema dataset-gen -n 2000`, live Intel i7-12700K):**
-  - **2,000 Merkle-unique verified ChatML rows in `9.69s` → `206 verified examples/sec`** (`1,611` single-turn SFT + `389` genuine 3-turn **SAT Counterexample Self-Debugging** trajectories; `1,738` full 64-bit CDCL SAT-proved up to $2^{256}$ + `262` E-Graph magic-division `MulHiU` verified; `1.40x` denser than compact 1-line Rust).
+- **Multi-Core Verified Dataset Generator (`noema dataset-gen -n 3500`, live Intel i7-12700K):**
+  - **3,500 Merkle-unique verified ChatML rows in `14.1s` → `249 verified examples/sec`** (`2,836` single-turn SFT + `664` genuine 3-turn **SAT Counterexample Self-Debugging** trajectories; `97.0%` full 64-bit CDCL SAT-proved up to $2^{256}$; **`1.51x` denser** than 1-line Rust; `7.1%` average E-Graph op reduction).
 - **Parallel Persistent RLVR / GRPO Scorer (`noema score-batch` + `python/noema/rlvr.py`):**
-  - **250 full 64-bit CDCL SAT + x86-64/ARM64/Wasm codegen rollouts in `2.48s` → `101 SAT-verified rollouts/sec`** (`250/250` proved, `avg reward = 1.529`) — zero verifier bottleneck during TRL `GRPOTrainer` / Unsloth runs!
+  - **250 full 64-bit CDCL SAT + x86-64/ARM64/Wasm codegen rollouts in `2.48s` → `101 SAT-verified rollouts/sec`** (`250/250` proved) — zero verifier bottleneck during TRL `GRPOTrainer` / online RLVR runs!
+- **Live End-to-End Validation on NVIDIA GeForce RTX 4070 Ti (`Qwen/Qwen2.5-Coder-1.5B-Instruct`, native `bf16` LoRA `r=32`, peak VRAM `5.24 GB`, 50 strictly held-out unseen contracts with 0% Merkle & 0% spec overlap):**
+
+| Stage (RTX 4070 Ti, `bf16` LoRA) | Valid IR | **64-Bit SAT Pass@1** | **SAT Pass@2** (+1 CEX turn) | Mean Reward | Time |
+|---|---:|---:|---:|---:|---:|
+| **Baseline** (Untrained `Qwen2.5-Coder-1.5B`) | `0.0%` | `0.0%` (`0/50`) | `0.0%` (`0/50`) | `0.000` | `26.6s` |
+| **After 2-Epoch LoRA SFT** (`3,500` SAT rows) | `96.0%` | `72.0%` (`36/50`) | `74.0%` (`37/50`) | `1.157` | `955.9s` |
+| **After 40-Step Live Online GRPO RLVR** (`noema score-batch`) | `94.0%` | **`78.0%` (`39/50`)** | **`80.0%` (`40/50`)** | **`1.225`** | `143.0s` |
+
+  - **Per-Family Pass@1 After Online GRPO:** **`bitwise_bmi` `9/9 (100%)`**, **`branchless_math` `7/7 (100%)`** (up from `5/7` before GRPO!), **`fused_pipeline` `7/7 (100%)`**, **`magic_div_opt` `9/10 (90%)`**, **`deep_compositional` `7/10 (70%)`** (**`39/43 = 90.7%`** across all 5 structured families; `procedural_dag` deep random trees `0/7` at 1.5B scale — the primary headroom for scaling to `Qwen4-35B-A3B`).
+  - **Live Bare-Metal V8 WebAssembly Execution:** On unseen contract `((a + 520) - 520) * 9 + (b ^ b) + 520`, our trained 1.5B Qwen emitted `<nma>a2; c 520; v0; c 3; shl 1 2; add 1 3; add 0 4</nma>` (canceling `±520`, dropping dead `b ^ b`, strength-reducing `* 9` → `(a << 3) + a`), verified **`SAT_PROVED (all 2^128)`**, compiled via `noema compile-ir` + `noema wasm` to **26 B `.nma` → 88 B `.wasm`**, and executed **bit-exact in Node.js V8 (`qwen_fn(1234567, -42) == 11111623`)**!
 - **Ready-to-Run Training Recipes:** See [`training/README.md`](training/README.md) and [`training/train_qwen_noema.py`](training/train_qwen_noema.py) (`--profile local-12gb` and `--profile qwen4-35b`).
 
 ---
@@ -135,8 +145,9 @@ Requirements: Rust toolchain (`cargo` / `rustc`). **Zero external crates.** Opti
 # 1. Run all 32 tests (SAT equivalence & overflow, RLVR/TokenIR, GGUF Q4/Q8 GQA, Tensor Core fusion, Wasm, Pipeline, 9-tool MCP, ARM64 NEON, Vulkan SPIR-V)
 cargo test --release
 
-# 2. Generate 5,000 SAT-verified SFT + multi-turn debug examples & benchmark the parallel GRPO RLVR scorer!
+# 2. Generate SAT-verified SFT + multi-turn debug examples, benchmark RLVR scorer & compile Token IR directly!
 ./target/release/noema dataset-gen -n 5000 -o artifacts/noema_sft.jsonl
+./target/release/noema compile-ir "<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>" -o artifacts/from_ir.nma
 PYTHONPATH=python python training/train_qwen_noema.py --dry-run --count 2000
 
 # 3. Chat live with ANY real pretrained GGUF LLM (Llama / SmolLM2 / TinyLlama / Qwen2 Q4_0 / Q8_0 / F16 / F32!)

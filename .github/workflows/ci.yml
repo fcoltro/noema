@@ -41,6 +41,8 @@ jobs:
           ./target/release/noema arm64 artifacts/ci_blend.nma --macho -o artifacts/ci_arm64_macho.o
           ./target/release/noema spirv --gemm -o artifacts/ci_gemm.spv
           ./target/release/noema wasm artifacts/ci_blend.nma -o artifacts/ci_blend.wasm --export blend
+          ./target/release/noema compile-ir "<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>" -o artifacts/ci_from_ir.nma
+          ./target/release/noema verify artifacts/ci_from_ir.nma --contract examples/masked_blend.nmac
           PIPE_OUT=$(./target/release/noema pipeline)
           echo "$PIPE_OUT"
           echo "$PIPE_OUT" | grep -F "SAT PROVED (0 signed overflows in domain)" > /dev/null

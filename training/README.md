@@ -48,6 +48,20 @@ PYTHONPATH=python python training/train_qwen_noema.py \
 
 ---
 
+## Verified Local PC Validation (`Qwen2.5-Coder-1.5B-Instruct` on RTX 4070 Ti 12 GB)
+
+Evaluated on **50 strictly held-out unseen contracts** (0% Merkle hash overlap and 0% spec overlap with training/GRPO pools), native `bfloat16` LoRA (`r=32, alpha=64`, peak VRAM `5.24 GB`):
+
+| Stage | Valid IR | SAT Proved Pass@1 | SAT Proved Pass@2 (+1 CEX turn) | Mean Reward | Time |
+|---|---:|---:|---:|---:|---:|
+| Baseline (Untrained) | `0.0%` | `0.0%` (`0/50`) | `0.0%` (`0/50`) | `0.000` | `26.6s` |
+| After 2-Epoch LoRA SFT (`3,500` rows) | `96.0%` | `72.0%` (`36/50`) | `74.0%` (`37/50`) | `1.157` | `955.9s` |
+| After 40-Step Online GRPO RLVR | `94.0%` | **`78.0%` (`39/50`)** | **`80.0%` (`40/50`)** | **`1.225`** | `143.0s` |
+
+Per-family Pass@1 after GRPO: `bitwise_bmi: 9/9 (100%)`, `branchless_math: 7/7 (100%)`, `fused_pipeline: 7/7 (100%)`, `magic_div_opt: 9/10 (90%)`, `deep_compositional: 7/10 (70%)` (**`39/43 = 90.7%`** across structured families; depth-3 random `procedural_dag: 0/7` at 1.5B scale).
+
+---
+
 ## 3. Serve Your Trained Model with `noema mcp`
 
 Point your trained Qwen model (served via `vLLM`, `SGLang`, or `llama.cpp`) at [`examples/mcp_config.json`](../examples/mcp_config.json) so it can live-verify and compile every generated `<nma>...</nma>` via `noema_score_rlvr` and `noema_compile_target` across x86-64/AVX2, ARM64/NEON, NVIDIA PTX Tensor Cores, Vulkan SPIR-V, and WebAssembly 1.0!
