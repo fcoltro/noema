@@ -34,16 +34,20 @@ jobs:
           ./target/release/noema synth examples/masked_blend.nmac -o artifacts/ci_blend.nma
           ./target/release/noema verify artifacts/ci_blend.nma --contract examples/masked_blend.nmac
           ./target/release/noema build artifacts/ci_blend.nma --out artifacts/ci_lib
-          ./target/release/noema ptx artifacts/div13_mix_fold.nma | grep -q "noema_gpu_fold"
-          ./target/release/noema ptx --tc sm_89 | grep -q "cp.async.cg.shared.global"
-          ./target/release/noema ptx --w4a8 sm_89 | grep -q "noema_gpu_gemm_w4a8_tc"
+          ./target/release/noema ptx artifacts/div13_mix_fold.nma | grep "noema_gpu_fold" > /dev/null
+          ./target/release/noema ptx --tc sm_89 | grep "cp.async.cg.shared.global" > /dev/null
+          ./target/release/noema ptx --w4a8 sm_89 | grep "noema_gpu_gemm_w4a8_tc" > /dev/null
           ./target/release/noema arm64 artifacts/ci_blend.nma -o artifacts/ci_arm64_elf.o
           ./target/release/noema arm64 artifacts/ci_blend.nma --macho -o artifacts/ci_arm64_macho.o
           ./target/release/noema spirv --gemm -o artifacts/ci_gemm.spv
           ./target/release/noema wasm artifacts/ci_blend.nma -o artifacts/ci_blend.wasm --export blend
-          ./target/release/noema pipeline | grep -q "SAT PROVED (0 signed overflows in domain)"
-          printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"noema_eval_nma","arguments":{"preset":"masked_blend","args":[65280,255,3855]}}}\n' | ./target/release/noema mcp | grep -q "61455"
-          cargo package --allow-dirty --list | grep -q "src/wasm.rs"
+          PIPE_OUT=$(./target/release/noema pipeline)
+          echo "$PIPE_OUT"
+          echo "$PIPE_OUT" | grep -F "SAT PROVED (0 signed overflows in domain)" > /dev/null
+          MCP_OUT=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"noema_eval_nma","arguments":{"preset":"masked_blend","args":[65280,255,3855]}}}\n' | ./target/release/noema mcp)
+          echo "$MCP_OUT" | grep -F "61455" > /dev/null
+          PKG_OUT=$(cargo package --allow-dirty --list)
+          echo "$PKG_OUT" | grep -F "src/wasm.rs" > /dev/null
           PYTHONPATH=python python3 -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')" || PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')"
 
       - name: Verify live Python FFI against zero-linker Windows PE32+ DLL
