@@ -3,6 +3,7 @@ use std::path::Path;
 
 use crate::eval::eval_scalar;
 use crate::ir::{ByteScanKind, CombineOp, Graph, LoopSchedule, NodeId, Op, Program};
+use crate::pipeline::{I64Pipeline, I64Stage};
 use crate::verifier::Contract;
 
 /// Parsed user-programmable Boundary Contract (`.nmac` file).
@@ -38,6 +39,14 @@ pub enum ContractSpec {
         name: String,
         pred_graph: Graph,
     },
+    PipelineI64 {
+        name: String,
+        init: i64,
+        combine: CombineOp,
+        stages: Vec<I64Stage>,
+        domain_bounds: Vec<(i64, i64)>,
+        fused_ref_graph: Graph,
+    },
     ArrayScan {
         name: String,
         body_graph: Graph,
@@ -60,6 +69,7 @@ impl ContractSpec {
             | ContractSpec::ArrayFold { name, .. }
             | ContractSpec::ArrayMapF32 { name, .. }
             | ContractSpec::ArrayFilter { name, .. }
+            | ContractSpec::PipelineI64 { name, .. }
             | ContractSpec::ArrayScan { name, .. }
             | ContractSpec::ByteScan { name, .. }
             | ContractSpec::DotI8 { name } => name,
@@ -131,6 +141,33 @@ impl ContractSpec {
                 },
                 pred_graph.clone(),
             )),
+            ContractSpec::PipelineI64 {
+                name,
+                init,
+                combine,
+                stages,
+                domain_bounds,
+                ..
+            } => {
+                let pipe = I64Pipeline {
+                    name: name.clone(),
+                    stages: stages.clone(),
+                    combine: *combine,
+                    init: *init,
+                };
+                let res = pipe.fuse_and_verify(
+                    domain_bounds,
+                    LoopSchedule {
+                        unroll: 4,
+                        accumulators: 2,
+                        use_bmi: true,
+                        use_lea: true,
+                        prefetch_dist: 256,
+                        vectorize_avx2: true,
+                    },
+                );
+                Some(res.optimized_program)
+            }
             ContractSpec::ArrayScan { body_graph, .. } => {
                 Some(Program::array_scan(LoopSchedule::default(), body_graph.clone()))
             }
@@ -197,6 +234,8 @@ pub fn parse_contract_str(input: &str) -> Result<ContractSpec, String> {
     let mut name: Option<String> = None;
     let mut kind_line: Option<String> = None;
     let mut spec_expr: Option<String> = None;
+    let mut stage_lines: Vec<(bool, String)> = Vec::new(); // (is_map, expr)
+    let mut domain_bounds: Vec<(i64, i64)> = Vec::new();
     let mut examples: Vec<(Vec<i64>, i64)> = Vec::new();
     let mut in_examples = false;
 
@@ -214,6 +253,31 @@ pub fn parse_contract_str(input: &str) -> Result<ContractSpec, String> {
         } else if let Some(rest) = line.strip_prefix("spec ") {
             in_examples = false;
             spec_expr = Some(rest.trim().to_string());
+        } else if let Some(rest) = line.strip_prefix("stage ") {
+            in_examples = false;
+            let rest = rest.trim();
+            if let Some(expr) = rest.strip_prefix("map ") {
+                stage_lines.push((true, expr.trim().to_string()));
+            } else if let Some(expr) = rest.strip_prefix("filter ") {
+                stage_lines.push((false, expr.trim().to_string()));
+            } else {
+                return Err(format!("expected `stage map <expr>` or `stage filter <expr>`, got `stage {rest}`"));
+            }
+        } else if let Some(rest) = line.strip_prefix("domain ") {
+            in_examples = false;
+            // Parse `[lo, hi]` or `lo..hi`
+            let cleaned = rest.trim().trim_start_matches('[').trim_end_matches(']');
+            let parts: Vec<&str> = if cleaned.contains("..") {
+                cleaned.split("..").collect()
+            } else {
+                cleaned.split(',').collect()
+            };
+            if parts.len() != 2 {
+                return Err(format!("invalid domain directive `domain {rest}` (expected `[lo, hi]`)"));
+            }
+            let lo = parse_int_literal(parts[0].trim())?;
+            let hi = parse_int_literal(parts[1].trim())?;
+            domain_bounds.push((lo, hi));
         } else if line == "examples" {
             in_examples = true;
         } else if line.starts_with("verify ") {
@@ -306,6 +370,58 @@ pub fn parse_contract_str(input: &str) -> Result<ContractSpec, String> {
         let mut parser = ExprParser::new(&expr, 2, VarMode::ArrayFilter);
         let pred_graph = parser.parse_graph()?;
         return Ok(ContractSpec::ArrayFilter { name, pred_graph });
+    }
+
+    if let Some(inner) = kind.strip_prefix("pipeline_i64(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+        let combine = match parts[0] {
+            "add" => CombineOp::Add,
+            "xor" => CombineOp::Xor,
+            "min" => CombineOp::MinS,
+            "max" => CombineOp::MaxS,
+            "or" => CombineOp::BitOr,
+            "and" => CombineOp::BitAnd,
+            other => return Err(format!("unknown pipeline_i64 combine op `{other}`")),
+        };
+        let mut init = combine.identity();
+        if let Some(init_part) = parts.get(1) {
+            if let Some(v) = init_part.strip_prefix("init=") {
+                init = parse_int_literal(v.trim())?;
+            }
+        }
+        if stage_lines.is_empty() {
+            return Err("pipeline_i64 requires at least one `stage map <expr>` or `stage filter <expr>`".into());
+        }
+        let mut stages = Vec::with_capacity(stage_lines.len());
+        for (is_map, expr) in &stage_lines {
+            let mut parser = ExprParser::new(expr, 3, VarMode::ArrayFold);
+            let g = parser.parse_graph()?;
+            stages.push(if *is_map { I64Stage::Map(g) } else { I64Stage::Filter(g) });
+        }
+        if domain_bounds.is_empty() {
+            domain_bounds.push((-1_000_000_000, 1_000_000_000));
+            domain_bounds.push((-1_000_000_000, 1_000_000_000));
+            domain_bounds.push((-1_000_000_000, 1_000_000_000));
+        } else if domain_bounds.len() == 1 {
+            let b = domain_bounds[0];
+            domain_bounds.push(b);
+            domain_bounds.push(b);
+        }
+        let pipe = I64Pipeline {
+            name: name.clone(),
+            stages: stages.clone(),
+            combine,
+            init,
+        };
+        let fused = pipe.fuse_and_verify(&domain_bounds, LoopSchedule::default());
+        return Ok(ContractSpec::PipelineI64 {
+            name,
+            init,
+            combine,
+            stages,
+            domain_bounds,
+            fused_ref_graph: fused.raw_fused_graph,
+        });
     }
 
     if kind == "array_scan" {

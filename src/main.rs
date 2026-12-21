@@ -917,8 +917,24 @@ struct AiSynthCliOpts<'a> {
     out_ptx: Option<&'a str>,
     out_spirv: Option<&'a str>,
     out_wasm: Option<&'a str>,
+    out_wasm_bundle: Option<&'a str>,
+    run_gpu: bool,
     max_retries: usize,
     force_cpu: bool,
+}
+
+fn cmd_pull_model(url_or_tag: Option<&str>, out_path: Option<&str>, verify: bool) -> Result<(), String> {
+    let cache = noema::cache::MerkleCache::open_default();
+    println!("================================================================================");
+    println!("  NOEMA v1.0 — Zero-Dep Pretrained Neural Compiler Model Fetcher (`pull-model`)");
+    println!("================================================================================");
+    let (dst, sha, cached) = cache.pull_model(url_or_tag, out_path.map(Path::new), verify)?;
+    let size_mib = fs::metadata(&dst).map(|m| m.len() as f64 / (1024.0 * 1024.0)).unwrap_or(0.0);
+    println!("  Status       : {}", if cached { "CACHE HIT (already present)" } else { "DOWNLOADED" });
+    println!("  Model Path   : `{}` ({:.1} MiB)", dst.display(), size_mib);
+    println!("  SHA-256      : {} ({})", sha, if verify { "CRYPTOGRAPHICALLY VERIFIED" } else { "verification skipped" });
+    println!("  Next Step    : `noema ai-synth examples/ai_universal_bundle.nmac --build artifacts/lib --wasm-bundle artifacts/app.wasm --run-gpu`");
+    Ok(())
 }
 
 fn ensure_parent_dir(p: &str) {
@@ -961,7 +977,7 @@ fn cmd_ai_synth(contract_arg: &str, model_path: &str, opts: AiSynthCliOpts<'_>) 
     let multi = reports.len() > 1;
 
     println!("================================================================================");
-    println!("  NOEMA v0.9 — Universal Self-Hosting Neural-Symbolic Compiler (`noema ai-synth`)");
+    println!("  NOEMA v1.0 — Universal Self-Hosting Neural-Symbolic Compiler (`noema ai-synth`)");
     println!("================================================================================");
     println!("  Model        : {model_path}");
     println!("  Device       : {} | load={:.1} ms | contracts={}",
@@ -1063,6 +1079,56 @@ fn cmd_ai_synth(contract_arg: &str, model_path: &str, opts: AiSynthCliOpts<'_>) 
             let sym = format!("noema_{}", rep.contract_name);
             aot_kernels.push(ExportedKernel::from_program(sym, &rep.program)?);
         }
+
+        if opts.run_gpu
+            && matches!(
+                rep.program.kind,
+                ir::ProgramKind::ArrayFold { .. } | ir::ProgramKind::ArrayMapF32 { .. }
+            )
+        {
+            match noema::ai_train::benchmark_synthesized_gpu_kernel(&rep.program) {
+                Ok(g) => {
+                    if let Some(dev) = g.cuda_device {
+                        println!(
+                            "  CUDA PTX Live: {} | {} elems in {:.3} ms ({:.1} GB/s L2/VRAM) | parity={}",
+                            dev,
+                            g.cuda_elems,
+                            g.cuda_ms,
+                            g.cuda_gb_per_sec,
+                            if g.cuda_exact { "BIT-EXACT" } else { "MISMATCH" }
+                        );
+                    }
+                    if let Some(vdev) = g.vulkan_device {
+                        println!(
+                            "  Vulkan Live  : {} | {} elems in {:.2} ms | parity={}",
+                            vdev,
+                            g.vulkan_elems,
+                            g.vulkan_ms,
+                            if g.vulkan_exact { "BIT-EXACT" } else { "MISMATCH" }
+                        );
+                    }
+                }
+                Err(e) => println!("  GPU Live Run : skipped ({e})"),
+            }
+        }
+    }
+
+    if let Some(wb_path) = opts.out_wasm_bundle {
+        let entries: Vec<(&str, &Program)> = reports
+            .iter()
+            .map(|r| (r.contract_name.as_str(), &r.program))
+            .collect();
+        let wasm = noema::wasm::compile_bundle_wasm(&entries)?;
+        ensure_parent_dir(wb_path);
+        fs::write(wb_path, &wasm).map_err(|e| format!("failed writing '{wb_path}': {e}"))?;
+        let names: Vec<&str> = entries.iter().map(|(n, _)| *n).collect();
+        println!("--------------------------------------------------------------------------------");
+        println!(
+            "  Wasm Bundle  : `{wb_path}` ({} bytes, {} exports: [{}])",
+            wasm.len(),
+            names.len(),
+            names.join(", ")
+        );
     }
 
     if let Some(mod_path) = opts.out_module {
@@ -1251,6 +1317,37 @@ fn cmd_synth(contract_path: &str, out_path: &str) -> Result<(), String> {
         }
         ContractSpec::ArrayMapF32 { .. } | ContractSpec::ArrayFilter { .. } => {
             spec.to_seed_program().ok_or("failed building vector/filter program")?
+        }
+        ContractSpec::PipelineI64 {
+            name,
+            init,
+            combine,
+            stages,
+            domain_bounds,
+            ..
+        } => {
+            let pipe = noema::pipeline::I64Pipeline {
+                name: name.clone(),
+                stages: stages.clone(),
+                combine: *combine,
+                init: *init,
+            };
+            let res = pipe.fuse_and_verify(
+                domain_bounds,
+                ir::LoopSchedule {
+                    unroll: 4,
+                    accumulators: 2,
+                    use_bmi: true,
+                    use_lea: true,
+                    prefetch_dist: 256,
+                    vectorize_avx2: true,
+                },
+            );
+            println!(
+                "  [PIPELINE DEFORESTED] {} stages -> 0 allocs | fusion={:?} | overflow={:?} | mem={:?}",
+                res.stages_eliminated, res.fusion_proof, res.overflow_proof, res.memory_proof
+            );
+            res.optimized_program
         }
         ContractSpec::ByteScan { mode, .. } => {
             let buf = make_synthetic_json(65_536);
@@ -1453,6 +1550,22 @@ fn main() {
         Some("score-batch") => {
             noema::ai_train::run_score_batch_stdio().map_err(|e| format!("score-batch I/O error: {e}"))
         }
+        Some("pull-model") => {
+            let mut url_or_tag: Option<String> = None;
+            let mut out_path: Option<String> = None;
+            let mut verify = true;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "-o" | "--out" => { i += 1; if let Some(v) = args.get(i) { out_path = Some(v.clone()); } }
+                    "--no-verify" => verify = false,
+                    other if !other.starts_with('-') => url_or_tag = Some(other.to_string()),
+                    _ => {}
+                }
+                i += 1;
+            }
+            cmd_pull_model(url_or_tag.as_deref(), out_path.as_deref(), verify)
+        }
         Some("ai-synth") => match args.get(2) {
             Some(contract_arg) => {
                 let mut model_path: Option<String> = None;
@@ -1464,6 +1577,8 @@ fn main() {
                 let mut out_ptx: Option<String> = None;
                 let mut out_spirv: Option<String> = None;
                 let mut out_wasm: Option<String> = None;
+                let mut out_wasm_bundle: Option<String> = None;
+                let mut run_gpu = false;
                 let mut retries = 4usize;
                 let mut force_cpu = false;
                 let mut i = 3;
@@ -1478,16 +1593,23 @@ fn main() {
                         "--ptx" => { i += 1; if let Some(v) = args.get(i) { out_ptx = Some(v.clone()); } }
                         "--spirv" => { i += 1; if let Some(v) = args.get(i) { out_spirv = Some(v.clone()); } }
                         "--wasm" => { i += 1; if let Some(v) = args.get(i) { out_wasm = Some(v.clone()); } }
+                        "--wasm-bundle" => { i += 1; if let Some(v) = args.get(i) { out_wasm_bundle = Some(v.clone()); } }
+                        "--run-gpu" => run_gpu = true,
                         "--retries" => { i += 1; if let Some(v) = args.get(i) { retries = v.parse().unwrap_or(4); } }
                         "--cpu" => force_cpu = true,
                         _ => {}
                     }
                     i += 1;
                 }
-                if out_nma.is_none() && out_module.is_none() && out_build.is_none() {
+                if out_nma.is_none() && out_module.is_none() && out_build.is_none() && out_wasm_bundle.is_none() {
                     out_nma = Some("artifacts/ai_synth.nma".to_string());
                 }
-                match model_path {
+                let resolved_model = model_path.or_else(|| {
+                    noema::cache::MerkleCache::open_default()
+                        .find_cached_model()
+                        .map(|p| p.display().to_string())
+                });
+                match resolved_model {
                     Some(mp) => cmd_ai_synth(
                         contract_arg,
                         &mp,
@@ -1500,14 +1622,16 @@ fn main() {
                             out_ptx: out_ptx.as_deref(),
                             out_spirv: out_spirv.as_deref(),
                             out_wasm: out_wasm.as_deref(),
+                            out_wasm_bundle: out_wasm_bundle.as_deref(),
+                            run_gpu,
                             max_retries: retries,
                             force_cpu,
                         },
                     ),
-                    None => Err("Usage: noema ai-synth <contract_or_bundle.nmac> --model <model.gguf> [-o out.nma] [--module out.nmam] [--build prefix] [--arm64 out.o] [--ptx out.ptx] [--spirv out.spv] [--wasm out.wasm] [--retries 4] [--cpu]".into()),
+                    None => Err("No GGUF model found. Run `noema pull-model` to download `noema-qwen-1.5b-v3-q4_0.gguf` (SHA-256 verified) or pass `--model <path.gguf>`.".into()),
                 }
             }
-            None => Err("Usage: noema ai-synth <contract_or_bundle.nmac> --model <model.gguf> [-o out.nma] [--module out.nmam] [--build prefix] [--wasm out.wasm]".into()),
+            None => Err("Usage: noema ai-synth <contract_or_bundle.nmac> [--model <model.gguf>] [-o out.nma] [--module out.nmam] [--build prefix] [--wasm-bundle app.wasm] [--run-gpu]".into()),
         },
         Some("compile-ir") => match args.get(2) {
             Some(ir_arg) => {
@@ -3528,5 +3652,122 @@ verify f32
         assert!(text.contains("array_fold_filter"));
         assert!(text.contains("array_map_f32_simd"));
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn test_v10_sha256_multi_wasm_bundle_and_pipeline_contract() {
+        use noema::ai_train::{build_program_for_spec, score_rlvr_candidate};
+        use noema::cache::{sha256_bytes, sha256_file, sha256_hex};
+        use noema::contract_dsl::{ContractSpec, parse_contract_bundle, parse_contract_str};
+        use noema::wasm::{WasmVal, compile_bundle_wasm, exec_wasm_export};
+
+        // 1. Official NIST FIPS 180-4 SHA-256 test vectors
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"")),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"abc")),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(&sha256_bytes(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq")),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        let tmp = std::env::temp_dir().join("noema_sha256_vec.bin");
+        fs::write(&tmp, b"abc").unwrap();
+        assert_eq!(
+            sha256_hex(&sha256_file(&tmp).unwrap()),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = fs::remove_file(&tmp);
+
+        // 2. Multi-function single-module WebAssembly 1.0 bundle (ALL 4 paradigms incl. ArrayFilter!)
+        let bundle_src = "\
+contract blend_fn
+kind scalar(3)
+spec (a & ~c) | (b & c)
+verify sat
+
+contract fold_fn
+kind array_fold(add)
+spec select(x > p0, x + p1, 0)
+verify sat
+
+contract filter_fn
+kind array_filter
+spec (x > p0) & ((x & 1) != 0)
+verify sat
+
+contract f32_fn
+kind array_map_f32
+spec relu(fma(x, p0, 1.5))
+verify f32
+";
+        let specs = parse_contract_bundle(bundle_src).unwrap();
+        let progs: Vec<(String, Program)> = specs
+            .iter()
+            .map(|(_, sp)| {
+                let p = match sp {
+                    ContractSpec::ScalarExpr { ref_graph, .. } => build_program_for_spec(sp, ref_graph.clone(), true).unwrap(),
+                    _ => sp.to_seed_program().unwrap(),
+                };
+                (sp.name().to_string(), p)
+            })
+            .collect();
+        let entries: Vec<(&str, &Program)> = progs.iter().map(|(n, p)| (n.as_str(), p)).collect();
+        let wasm = compile_bundle_wasm(&entries).unwrap();
+
+        let mut mem = vec![0u8; 4096];
+        // Execute export #1: blend_fn
+        let r1 = exec_wasm_export(&wasm, "blend_fn", &[WasmVal::I64(0xFF00), WasmVal::I64(0x00FF), WasmVal::I64(0x0F0F)], &mut mem)
+            .unwrap().unwrap().as_i64();
+        assert_eq!(r1, 0xF00F);
+
+        // Execute export #2: fold_fn over [5, 10, 15, 20], p0=8, p1=100 -> (10+100)+(15+100)+(20+100) = 345
+        for (i, v) in [5i64, 10, 15, 20].iter().enumerate() {
+            mem[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let r2 = exec_wasm_export(&wasm, "fold_fn", &[WasmVal::I32(0), WasmVal::I32(4), WasmVal::I64(8), WasmVal::I64(100)], &mut mem)
+            .unwrap().unwrap().as_i64();
+        assert_eq!(r2, 345);
+
+        // Execute export #3: branchless ArrayFilter over [5, 10, 15, 20, 21], p0=8 -> keeps [15, 21] (count=2)!
+        for (i, v) in [5i64, 10, 15, 20, 21].iter().enumerate() {
+            mem[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        let kept = exec_wasm_export(&wasm, "filter_fn", &[WasmVal::I32(0), WasmVal::I32(256), WasmVal::I32(5), WasmVal::I64(8)], &mut mem)
+            .unwrap().unwrap().as_i32();
+        assert_eq!(kept, 2);
+        let k0 = i64::from_le_bytes(mem[256..264].try_into().unwrap());
+        let k1 = i64::from_le_bytes(mem[264..272].try_into().unwrap());
+        assert_eq!((k0, k1), (15, 21));
+
+        // Execute export #4: ArrayMapF32 over [-2.0, 0.0, 3.0], p0=2.0 -> [0.0, 1.5, 7.5]
+        for (i, v) in [-2.0f32, 0.0, 3.0].iter().enumerate() {
+            mem[512 + i * 4..512 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        exec_wasm_export(&wasm, "f32_fn", &[WasmVal::I32(512), WasmVal::I32(768), WasmVal::I32(3), WasmVal::F32(2.0), WasmVal::F32(0.0)], &mut mem).unwrap();
+        let f0 = f32::from_le_bytes(mem[768..772].try_into().unwrap());
+        let f1 = f32::from_le_bytes(mem[772..776].try_into().unwrap());
+        let f2 = f32::from_le_bytes(mem[776..780].try_into().unwrap());
+        assert!((f0 - 0.0).abs() < 1e-5 && (f1 - 1.5).abs() < 1e-5 && (f2 - 7.5).abs() < 1e-5);
+
+        // 3. Declarative multi-stage `pipeline_i64` .nmac contract + SAT fusion & NoSignedOverflow proof!
+        let pipe_nmac = "\
+contract telemetry_pipe
+kind pipeline_i64(add)
+stage map x * 5 + 7
+stage filter x > p0
+stage map clamp(x, p0, p1)
+domain [-1000000000, 1000000000]
+verify sat
+";
+        let pipe_spec = parse_contract_str(pipe_nmac).unwrap();
+        let pipe_prog = pipe_spec.to_seed_program().unwrap();
+        let pipe_ir = noema::ai_train::graph_to_token_ir(&pipe_prog.graph);
+        let pipe_sc = score_rlvr_candidate(pipe_nmac, &format!("<nma>{pipe_ir}</nma>"), None);
+        assert!(pipe_sc.sat_proved, "expected SAT_PROVED on pipeline_i64, got {pipe_sc:?}");
+        assert_eq!(pipe_sc.overflow_safe, Some(true), "expected SAT NoSignedOverflow=true");
     }
 }

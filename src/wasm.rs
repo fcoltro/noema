@@ -424,9 +424,14 @@ fn emit_wasm_i64_dag(
     Ok(loc)
 }
 
-/// Compile ANY NOEMA `Scalar`, `InPlaceTuple`, `ArrayFold`, `DotI8`, or `ArrayMapF32` `.nma` program
-/// directly into a valid binary **WebAssembly 1.0 (`.wasm`)** module!
-pub fn compile_program_wasm(prog: &Program, export_name: &str) -> Result<Vec<u8>, String> {
+struct CompiledWasmFunc {
+    params: Vec<u8>,
+    results: Vec<u8>,
+    local_decls: Vec<(u32, u8)>,
+    body: Vec<u8>,
+}
+
+fn compile_wasm_func(prog: &Program) -> Result<CompiledWasmFunc, String> {
     prog.validate()?;
     let g = prog.graph.compact();
 
@@ -649,56 +654,164 @@ pub fn compile_program_wasm(prog: &Program, export_name: &str) -> Result<Vec<u8>
                     code,
                 )
             }
-            other => return Err(format!("WebAssembly backend supports Scalar, InPlaceTuple, ArrayFold, DotI8, ArrayMapF32 (got {other:?})")),
+            ProgramKind::ArrayFilter { .. } => {
+                // Branchless memory-safe stream compaction:
+                // fn(in_ptr: i32, out_ptr: i32, len: i32, p0: i64) -> i32 (kept count)
+                // params: 0=in_ptr(i32), 1=out_ptr(i32), 2=len(i32), 3=p0(i64)
+                // locals: 4=idx(i32), 5=out_idx(i32), 6=elem(i64), 7..7+n=nodes(i64), 7+n=tmp_a, 8+n=tmp_b
+                let n = g.nodes.len() as u32;
+                let mut code = Vec::new();
+                emit_i32_const(&mut code, 0);
+                emit_local_set(&mut code, 4); // idx = 0
+                emit_i32_const(&mut code, 0);
+                emit_local_set(&mut code, 5); // out_idx = 0
+                code.extend_from_slice(&[0x02, 0x40, 0x03, 0x40]); // block; loop
+                emit_local_get(&mut code, 4);
+                emit_local_get(&mut code, 2);
+                code.push(0x4F); // i32.ge_u (idx >= len)
+                code.extend_from_slice(&[0x0D, 0x01]); // br_if 1
+                // elem = *(in_ptr + idx * 8)
+                emit_local_get(&mut code, 0);
+                emit_local_get(&mut code, 4);
+                emit_i32_const(&mut code, 3);
+                code.push(0x74);
+                code.push(0x6A);
+                code.extend_from_slice(&[0x29, 0x03, 0x00]); // i64.load align=8
+                emit_local_set(&mut code, 6);
+                let loc = emit_wasm_i64_dag(&mut code, &g, &[6, 3], 7, 7 + n, 8 + n)?;
+                let pred_l = loc[g.outputs[0] as usize];
+                // Branchless store: *(out_ptr + out_idx * 8) = elem (safe: out_idx <= idx < len)
+                emit_local_get(&mut code, 1);
+                emit_local_get(&mut code, 5);
+                emit_i32_const(&mut code, 3);
+                code.push(0x74);
+                code.push(0x6A);
+                emit_local_get(&mut code, 6);
+                code.extend_from_slice(&[0x37, 0x03, 0x00]); // i64.store align=8
+                // out_idx += (pred != 0) ? 1 : 0
+                emit_local_get(&mut code, 5);
+                emit_local_get(&mut code, pred_l);
+                emit_i64_const(&mut code, 0);
+                code.push(0x52); // i64.ne -> i32 (0 or 1)
+                code.push(0x6A); // i32.add
+                emit_local_set(&mut code, 5);
+                // idx += 1
+                emit_local_get(&mut code, 4);
+                emit_i32_const(&mut code, 1);
+                code.push(0x6A);
+                emit_local_set(&mut code, 4);
+                code.extend_from_slice(&[0x0C, 0x00, 0x0B, 0x0B]); // br 0; end loop; end block
+                emit_local_get(&mut code, 5);
+                code.push(0x0B); // end func
+                (
+                    vec![TY_I32, TY_I32, TY_I32, TY_I64],
+                    vec![TY_I32],
+                    vec![(2, TY_I32), (n + 3, TY_I64)],
+                    code,
+                )
+            }
+            other => return Err(format!("WebAssembly backend supports Scalar, InPlaceTuple, ArrayFold, ArrayFilter, DotI8, ArrayMapF32 (got {other:?})")),
         };
 
-    // Assemble complete spec-compliant WebAssembly 1.0 module!
-    let mut wasm = Vec::with_capacity(128 + body.len());
+    Ok(CompiledWasmFunc {
+        params,
+        results,
+        local_decls,
+        body,
+    })
+}
+
+/// Compile ONE OR MORE NOEMA `.nma` programs (`Scalar`, `InPlaceTuple`, `ArrayFold`, `ArrayFilter`,
+/// `DotI8`, `ArrayMapF32`) into a SINGLE valid multi-export **WebAssembly 1.0 (`.wasm`)** module
+/// with deduplicated Type signatures and a shared exported linear `memory`!
+pub fn compile_bundle_wasm(entries: &[(&str, &Program)]) -> Result<Vec<u8>, String> {
+    if entries.is_empty() {
+        return Err("cannot compile empty WebAssembly bundle".into());
+    }
+
+    let mut funcs: Vec<(&str, CompiledWasmFunc)> = Vec::with_capacity(entries.len());
+    for &(name, prog) in entries {
+        funcs.push((name, compile_wasm_func(prog)?));
+    }
+
+    // Deduplicate function signatures for minimal Section 1 (Type)
+    let mut types: Vec<(&[u8], &[u8])> = Vec::new();
+    let mut fn_type_idxs: Vec<u32> = Vec::with_capacity(funcs.len());
+    for (_, f) in &funcs {
+        let sig = (f.params.as_slice(), f.results.as_slice());
+        if let Some(pos) = types.iter().position(|&t| t == sig) {
+            fn_type_idxs.push(pos as u32);
+        } else {
+            fn_type_idxs.push(types.len() as u32);
+            types.push(sig);
+        }
+    }
+
+    let total_body_bytes: usize = funcs.iter().map(|(_, f)| f.body.len()).sum();
+    let mut wasm = Vec::with_capacity(128 + total_body_bytes);
     wasm.extend_from_slice(&WASM_MAGIC);
     wasm.extend_from_slice(&WASM_VERSION_1);
 
     // Section 1: Type
     let mut sec_type = Vec::new();
-    push_uleb128(&mut sec_type, 1); // 1 type
-    sec_type.push(0x60); // func
-    push_uleb128(&mut sec_type, params.len() as u64);
-    sec_type.extend_from_slice(&params);
-    push_uleb128(&mut sec_type, results.len() as u64);
-    sec_type.extend_from_slice(&results);
+    push_uleb128(&mut sec_type, types.len() as u64);
+    for (params, results) in &types {
+        sec_type.push(0x60); // func
+        push_uleb128(&mut sec_type, params.len() as u64);
+        sec_type.extend_from_slice(params);
+        push_uleb128(&mut sec_type, results.len() as u64);
+        sec_type.extend_from_slice(results);
+    }
     push_section(&mut wasm, 1, &sec_type);
 
-    // Section 3: Function (1 func -> type 0)
-    push_section(&mut wasm, 3, &[1, 0]);
+    // Section 3: Function
+    let mut sec_func = Vec::new();
+    push_uleb128(&mut sec_func, fn_type_idxs.len() as u64);
+    for &tidx in &fn_type_idxs {
+        push_uleb128(&mut sec_func, tidx as u64);
+    }
+    push_section(&mut wasm, 3, &sec_func);
 
-    // Section 5: Memory (1 linear memory, min 1 page = 64 KiB)
-    push_section(&mut wasm, 5, &[1, 0x00, 1]);
+    // Section 5: Memory (1 linear memory, min 1 page = 64 KiB, or 4 pages for multi-kernel bundles)
+    let min_pages = if funcs.len() > 1 { 4u8 } else { 1u8 };
+    push_section(&mut wasm, 5, &[1, 0x00, min_pages]);
 
-    // Section 7: Export ("memory" + export_name)
+    // Section 7: Export ("memory" + every kernel export_name)
     let mut sec_exp = Vec::new();
-    push_uleb128(&mut sec_exp, 2);
+    push_uleb128(&mut sec_exp, (1 + funcs.len()) as u64);
     push_str(&mut sec_exp, "memory");
     sec_exp.push(0x02); // memory export
     push_uleb128(&mut sec_exp, 0);
-    push_str(&mut sec_exp, export_name);
-    sec_exp.push(0x00); // func export
-    push_uleb128(&mut sec_exp, 0);
+    for (idx, (export_name, _)) in funcs.iter().enumerate() {
+        push_str(&mut sec_exp, export_name);
+        sec_exp.push(0x00); // func export
+        push_uleb128(&mut sec_exp, idx as u64);
+    }
     push_section(&mut wasm, 7, &sec_exp);
 
     // Section 10: Code
-    let mut fn_body = Vec::new();
-    push_uleb128(&mut fn_body, local_decls.len() as u64);
-    for (count, ty) in local_decls {
-        push_uleb128(&mut fn_body, count as u64);
-        fn_body.push(ty);
-    }
-    fn_body.extend_from_slice(&body);
     let mut sec_code = Vec::new();
-    push_uleb128(&mut sec_code, 1); // 1 function body
-    push_uleb128(&mut sec_code, fn_body.len() as u64);
-    sec_code.extend_from_slice(&fn_body);
+    push_uleb128(&mut sec_code, funcs.len() as u64);
+    for (_, f) in &funcs {
+        let mut fn_body = Vec::new();
+        push_uleb128(&mut fn_body, f.local_decls.len() as u64);
+        for &(count, ty) in &f.local_decls {
+            push_uleb128(&mut fn_body, count as u64);
+            fn_body.push(ty);
+        }
+        fn_body.extend_from_slice(&f.body);
+        push_uleb128(&mut sec_code, fn_body.len() as u64);
+        sec_code.extend_from_slice(&fn_body);
+    }
     push_section(&mut wasm, 10, &sec_code);
 
     Ok(wasm)
+}
+
+/// Compile ANY single NOEMA `Scalar`, `InPlaceTuple`, `ArrayFold`, `ArrayFilter`, `DotI8`, or
+/// `ArrayMapF32` `.nma` program directly into a valid binary **WebAssembly 1.0 (`.wasm`)** module!
+pub fn compile_program_wasm(prog: &Program, export_name: &str) -> Result<Vec<u8>, String> {
+    compile_bundle_wasm(&[(export_name, prog)])
 }
 
 // =============================================================================
@@ -755,9 +868,28 @@ fn read_sleb(bytes: &[u8], pos: &mut usize) -> Result<i64, String> {
     }
 }
 
-/// Decode and execute a NOEMA-emitted `.wasm` binary module byte-for-byte in our zero-dep Wasm 1.0 VM!
+/// Decode and execute a NOEMA-emitted `.wasm` binary module (function 0) in our zero-dep Wasm 1.0 VM!
 pub fn exec_wasm_module(
     wasm: &[u8],
+    args: &[WasmVal],
+    mem: &mut [u8],
+) -> Result<Option<WasmVal>, String> {
+    exec_wasm_func_inner(wasm, None, args, mem)
+}
+
+/// Decode and execute ANY named export inside a multi-function NOEMA `.wasm` bundle!
+pub fn exec_wasm_export(
+    wasm: &[u8],
+    export_name: &str,
+    args: &[WasmVal],
+    mem: &mut [u8],
+) -> Result<Option<WasmVal>, String> {
+    exec_wasm_func_inner(wasm, Some(export_name), args, mem)
+}
+
+fn exec_wasm_func_inner(
+    wasm: &[u8],
+    target_export: Option<&str>,
     args: &[WasmVal],
     mem: &mut [u8],
 ) -> Result<Option<WasmVal>, String> {
@@ -765,8 +897,11 @@ pub fn exec_wasm_module(
         return Err("invalid WebAssembly 1.0 magic/version".into());
     }
     let mut pos = 8usize;
-    let mut code_slice: Option<&[u8]> = None;
-    let mut has_result = false;
+    let mut type_has_result: Vec<bool> = Vec::new();
+    let mut func_types: Vec<usize> = Vec::new();
+    let mut export_func_idx: Option<usize> = None;
+    let mut bodies: Vec<&[u8]> = Vec::new();
+
     while pos < wasm.len() {
         let sec_id = wasm[pos];
         pos += 1;
@@ -777,21 +912,56 @@ pub fn exec_wasm_module(
         }
         if sec_id == 1 {
             let mut p = pos;
-            let _ntypes = read_uleb(wasm, &mut p)?;
-            let _tag = wasm[p]; p += 1;
-            let np = read_uleb(wasm, &mut p)? as usize;
-            p += np;
-            let nr = read_uleb(wasm, &mut p)? as usize;
-            has_result = nr > 0;
+            let ntypes = read_uleb(wasm, &mut p)? as usize;
+            for _ in 0..ntypes {
+                let _tag = wasm[p]; p += 1;
+                let np = read_uleb(wasm, &mut p)? as usize;
+                p += np;
+                let nr = read_uleb(wasm, &mut p)? as usize;
+                p += nr;
+                type_has_result.push(nr > 0);
+            }
+        } else if sec_id == 3 {
+            let mut p = pos;
+            let nfn = read_uleb(wasm, &mut p)? as usize;
+            for _ in 0..nfn {
+                func_types.push(read_uleb(wasm, &mut p)? as usize);
+            }
+        } else if sec_id == 7 {
+            let mut p = pos;
+            let nexp = read_uleb(wasm, &mut p)? as usize;
+            for _ in 0..nexp {
+                let nlen = read_uleb(wasm, &mut p)? as usize;
+                let name = std::str::from_utf8(&wasm[p..p + nlen]).unwrap_or("");
+                p += nlen;
+                let kind = wasm[p]; p += 1;
+                let idx = read_uleb(wasm, &mut p)? as usize;
+                if kind == 0x00 && target_export == Some(name) {
+                    export_func_idx = Some(idx);
+                }
+            }
         } else if sec_id == 10 {
             let mut p = pos;
-            let _nfn = read_uleb(wasm, &mut p)?;
-            let body_len = read_uleb(wasm, &mut p)? as usize;
-            code_slice = Some(&wasm[p..p + body_len]);
+            let nfn = read_uleb(wasm, &mut p)? as usize;
+            for _ in 0..nfn {
+                let body_len = read_uleb(wasm, &mut p)? as usize;
+                bodies.push(&wasm[p..p + body_len]);
+                p += body_len;
+            }
         }
         pos = sec_end;
     }
-    let body = code_slice.ok_or("Wasm module missing Code section")?;
+
+    let fn_idx = match target_export {
+        Some(name) => export_func_idx.ok_or_else(|| format!("Wasm export `{name}` not found"))?,
+        None => 0,
+    };
+    let body = *bodies.get(fn_idx).ok_or("Wasm module missing target Code body")?;
+    let has_result = func_types
+        .get(fn_idx)
+        .and_then(|&ti| type_has_result.get(ti))
+        .copied()
+        .unwrap_or(false);
     let mut p = 0usize;
     let n_decls = read_uleb(body, &mut p)? as usize;
     let mut locals: Vec<WasmVal> = args.to_vec();

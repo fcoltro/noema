@@ -1,0 +1,12 @@
+# NOEMA v1.0 Declarative Multi-Stage Zero-Allocation Pipeline Contract
+# Automatically deforests all 3 intermediate buffers -> 0 allocations, E-Graph superoptimizes,
+# and passes the Triple Formal Verification Gate (64-bit SAT Fusion + SAT NoSignedOverflow + Memory Safety):
+#   noema synth examples/telemetry_pipeline.nmac -o artifacts/telemetry_pipe.nma
+
+contract telemetry_pipe
+kind pipeline_i64(add)
+stage map x * 5 + 7
+stage filter x > p0
+stage map clamp(x, p0, p1)
+domain [-1000000000, 1000000000]
+verify sat

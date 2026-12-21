@@ -9,10 +9,13 @@ use std::fs;
 use std::io::{self, BufRead, Write};
 use std::path::Path;
 
-use crate::ai_train::{neural_synthesize_bundle, score_rlvr_candidate};
+use crate::ai_train::{
+    benchmark_synthesized_gpu_kernel, neural_synthesize_bundle, score_rlvr_candidate,
+};
 use crate::aot::{ExportedKernel, write_aot_bundle};
 use crate::arm64::{compile_program_arm64, emit_arm64_elf64_obj, emit_arm64_macho_obj};
 use crate::autotune::run_gpu_autotuner;
+use crate::cache::MerkleCache;
 use crate::codec::{decode_program, encode_program};
 use crate::contract_dsl::{ContractSpec, parse_contract_str};
 use crate::cuda_rt::CudaRuntime;
@@ -32,7 +35,7 @@ use crate::spirv::{
 };
 use crate::verifier::ProofStatus;
 use crate::vulkan_rt::VulkanComputeRuntime;
-use crate::wasm::compile_program_wasm;
+use crate::wasm::{compile_bundle_wasm, compile_program_wasm};
 use crate::x86_64::{CpuCaps, compile_program};
 
 pub const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -889,10 +892,14 @@ fn tool_ai_synth(args: &JsonValue) -> Result<String, String> {
         .get("contract_text")
         .and_then(|v| v.as_str())
         .ok_or("missing required 'contract_text' (.nmac contract or multi-contract bundle)")?;
-    let model_path = args
-        .get("model_path")
-        .and_then(|v| v.as_str())
-        .ok_or("missing required 'model_path' (path to NOEMA-trained Qwen .gguf)")?;
+    let model_path = match args.get("model_path").and_then(|v| v.as_str()) {
+        Some(p) => p.to_string(),
+        None => MerkleCache::open_default()
+            .find_cached_model()
+            .ok_or("missing 'model_path' and no cached model found (run `noema pull-model`)")?
+            .display()
+            .to_string(),
+    };
     let max_retries = args
         .get("max_retries")
         .and_then(|v| v.as_i64())
@@ -900,8 +907,10 @@ fn tool_ai_synth(args: &JsonValue) -> Result<String, String> {
         .clamp(1, 6) as usize;
     let out_module = args.get("out_module").and_then(|v| v.as_str());
     let out_build = args.get("out_build").and_then(|v| v.as_str());
+    let out_wasm_bundle = args.get("out_wasm_bundle").and_then(|v| v.as_str());
+    let run_gpu = args.get("run_gpu").and_then(|v| v.as_bool()).unwrap_or(false);
 
-    let reports = neural_synthesize_bundle(Path::new(model_path), contract_text, max_retries, false)?;
+    let reports = neural_synthesize_bundle(Path::new(&model_path), contract_text, max_retries, false)?;
     let mut module = NoemaModule::new();
     let mut aot_kernels: Vec<ExportedKernel> = Vec::new();
     let mut out = format!(
@@ -934,6 +943,39 @@ fn tool_ai_synth(args: &JsonValue) -> Result<String, String> {
             rep.spirv_bytes,
             hex_encode(&bytes)
         ));
+        if run_gpu
+            && matches!(
+                rep.program.kind,
+                ProgramKind::ArrayFold { .. } | ProgramKind::ArrayMapF32 { .. }
+            )
+        {
+            if let Ok(g) = benchmark_synthesized_gpu_kernel(&rep.program) {
+                if let Some(dev) = g.cuda_device {
+                    out.push_str(&format!(
+                        "  CUDA PTX Live: {} | {} elems in {:.3} ms ({:.1} GB/s VRAM, exact={})\n",
+                        dev, g.cuda_elems, g.cuda_ms, g.cuda_gb_per_sec, g.cuda_exact
+                    ));
+                }
+                if let Some(vdev) = g.vulkan_device {
+                    out.push_str(&format!(
+                        "  Vulkan Live  : {} | {} elems in {:.2} ms (exact={})\n",
+                        vdev, g.vulkan_elems, g.vulkan_ms, g.vulkan_exact
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(wb) = out_wasm_bundle {
+        let entries: Vec<(&str, &Program)> = reports.iter().map(|r| (r.contract_name.as_str(), &r.program)).collect();
+        let wasm = compile_bundle_wasm(&entries)?;
+        if let Some(parent) = Path::new(wb).parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        fs::write(wb, &wasm).map_err(|e| format!("failed writing '{wb}': {e}"))?;
+        out.push_str(&format!("Wasm Multi-Export Bundle: `{wb}` ({} bytes, {} exports)\n", wasm.len(), entries.len()));
     }
 
     if let Some(mp) = out_module {
@@ -1215,19 +1257,18 @@ fn tool_definitions() -> JsonValue {
                     (
                         "properties",
                         JsonValue::obj(vec![
-                            ("contract_text", str_prop("Boundary contract (.nmac syntax, single or multi-contract bundle; supports scalar, array_fold, array_filter, array_map_f32)")),
-                            ("model_path", str_prop("Path to NOEMA-trained Qwen .gguf file")),
+                            ("contract_text", str_prop("Boundary contract (.nmac syntax, single or multi-contract bundle; supports scalar, array_fold, array_filter, array_map_f32, pipeline_i64)")),
+                            ("model_path", str_prop("Optional path to NOEMA-trained Qwen .gguf file (defaults to cached `noema pull-model` path)")),
                             ("max_retries", int_prop("Max SAT/F32 counterexample self-repair & Best-of-N turns (1..6, default 4)")),
                             ("out_module", str_prop("Optional output path to emit a Merkle-linked .nmam module")),
                             ("out_build", str_prop("Optional output path prefix to emit a zero-linker native AOT bundle (.dll/.obj/.o/.h/.py)")),
+                            ("out_wasm_bundle", str_prop("Optional output path to emit ONE multi-function WebAssembly 1.0 .wasm module exporting all kernels")),
+                            ("run_gpu", JsonValue::obj(vec![("type", JsonValue::Str("boolean".into())), ("description", JsonValue::Str("Execute synthesized vector kernels LIVE on attached NVIDIA CUDA PTX and Vulkan SPIR-V GPUs to measure bandwidth & parity".into()))])),
                         ]),
                     ),
                     (
                         "required",
-                        JsonValue::Array(vec![
-                            JsonValue::Str("contract_text".into()),
-                            JsonValue::Str("model_path".into()),
-                        ]),
+                        JsonValue::Array(vec![JsonValue::Str("contract_text".into())]),
                     ),
                 ]),
             ),

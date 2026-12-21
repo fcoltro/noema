@@ -62,18 +62,17 @@ Per-family unseen Pass@1 after Online GRPO (**6/8 families at `100%`**): `bitwis
 
 ---
 
-## 3. Download Pretrained GGUF OR Export Your Own LoRA & Run Zero-Python `noema ai-synth`!
+## 3. One-Command Pretrained Model Pull OR Export Your Own LoRA & Run Zero-Python `noema ai-synth`!
 
-Download our publicly released **`noema-qwen-1.5b-v3-q4_0.gguf` (`945.0 MiB`)** directly from GitHub Releases:
+Fetch & cryptographically verify **`noema-qwen-1.5b-v3-q4_0.gguf` (`945.0 MiB`)** straight from GitHub Releases (built-in pure-Rust SHA-256):
 
 ```bash
-gh release download v0.9.0 -R fcoltro/noema -p "noema-qwen-1.5b-v3-q4_0.gguf"
+./target/release/noema pull-model
 
-# Synthesize a 4-kernel scalar + SIMD + filter + F32 bundle into .nmam + native DLL/ELF/H/PY + PTX + SPIR-V + Wasm (zero Python!)
+# Synthesize a 4-kernel scalar + SIMD + filter + F32 bundle into .nmam + native DLL/ELF/H/PY + 646 B 4-export .wasm + live CUDA/Vulkan GPU run (zero Python!)
 ./target/release/noema ai-synth examples/ai_universal_bundle.nmac \
-  --model noema-qwen-1.5b-v3-q4_0.gguf \
   --module artifacts/ai_bundle.nmam --build artifacts/ai_bundle_lib \
-  --ptx artifacts/ai.ptx --spirv artifacts/ai.spv --wasm artifacts/ai.wasm
+  --wasm-bundle artifacts/all4.wasm --ptx artifacts/ai.ptx --spirv artifacts/ai.spv --run-gpu
 ```
 
 Or merge and quantize your own trained LoRA adapter directly to GGUF v3 (zero `llama.cpp` required!):

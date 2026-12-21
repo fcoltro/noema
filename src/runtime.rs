@@ -134,8 +134,10 @@ impl Engine {
                 let ev = evolve_array_kernel(name, &seed, &sample, 0, 1000);
                 ev.best_program
             }
-            ContractSpec::ArrayMapF32 { .. } | ContractSpec::ArrayFilter { .. } => {
-                spec.to_seed_program().ok_or("invalid vector/filter contract")?
+            ContractSpec::ArrayMapF32 { .. }
+            | ContractSpec::ArrayFilter { .. }
+            | ContractSpec::PipelineI64 { .. } => {
+                spec.to_seed_program().ok_or("invalid vector/filter/pipeline contract")?
             }
             ContractSpec::ByteScan { mode, .. } => {
                 let buf = vec![b'{'; 65_536];

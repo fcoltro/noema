@@ -25,7 +25,7 @@ jobs:
       - name: Run formal verification, SAT, RLVR, GGUF, LLM, MCP, ARM64/NEON, SPIR-V, Wasm & Pipeline test suite
         run: cargo test --release -- --nocapture
 
-      - name: Run NOEMA v0.9 native arena
+      - name: Run NOEMA v1.0 native arena
         run: cargo run --release
 
       - name: Verify .nmac CLI, PTX Tensor Core V2/W4A8, ARM64 ELF64/Mach-O, SPIR-V, Wasm, Pipeline, RLVR Dataset/Scorer, 10-tool MCP, Packaging & Python SDK
@@ -46,6 +46,9 @@ jobs:
           PIPE_OUT=$(./target/release/noema pipeline)
           echo "$PIPE_OUT"
           echo "$PIPE_OUT" | grep -F "SAT PROVED (0 signed overflows in domain)" > /dev/null
+          PIPE_SYNTH_OUT=$(./target/release/noema synth examples/telemetry_pipeline.nmac -o artifacts/ci_pipe.nma)
+          echo "$PIPE_SYNTH_OUT"
+          echo "$PIPE_SYNTH_OUT" | grep -F "overflow=ProvedNoOverflow" > /dev/null
           MCP_OUT=$(printf '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}\n{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"noema_eval_nma","arguments":{"preset":"masked_blend","args":[65280,255,3855]}}}\n{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"noema_score_rlvr","arguments":{"contract_text":"contract mb\\nkind scalar(3)\\nspec (a & ~c) | (b & c)\\nverify sat","candidate_ir":"<nma>a3; v0; v1; v2; xor 1 0; andn 2 3; xor 1 4</nma>"}}}\n{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"noema_score_rlvr","arguments":{"contract_text":"contract rf\\nkind array_map_f32\\nspec relu(fma(x, p0, 1.75))\\nverify f32","candidate_ir":"<nma>a2; v0; v1; fc 1.75; ffma 0 1 2; fc 0; fmax 3 4</nma>"}}}\n' | ./target/release/noema mcp)
           echo "$MCP_OUT" | grep -F "noema_ai_synth" > /dev/null
           echo "$MCP_OUT" | grep -F "61455" > /dev/null
@@ -57,6 +60,8 @@ jobs:
           echo "$PKG_OUT" | grep -F "src/ai_train.rs" > /dev/null
           echo "$PKG_OUT" | grep -F "training/export_noema_gguf.py" > /dev/null
           echo "$PKG_OUT" | grep -F "examples/ai_universal_bundle.nmac" > /dev/null
+          echo "$PKG_OUT" | grep -F "examples/telemetry_pipeline.nmac" > /dev/null
+          echo "$PKG_OUT" | grep -F "CHANGELOG.md" > /dev/null
           PYTHONPATH=python python3 -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')" || PYTHONPATH=python python -c "import noema; f = noema.compile_contract('contract ci_b\nkind scalar(3)\nspec (a & ~c) | (b & c)\nverify sat\n'); assert f(0xFF00, 0x00FF, 0x0F0F) == 0xF00F; print('Python SDK CI OK!')"
 
       - name: Verify live Python FFI against zero-linker Windows PE32+ DLL

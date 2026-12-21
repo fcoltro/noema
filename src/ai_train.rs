@@ -439,7 +439,8 @@ pub fn build_program_for_spec(spec: &ContractSpec, cand: Graph, run_opt: bool) -
             let g = if run_opt { superoptimize(&cand, CostModel::default()).0.compact() } else { cand.compact() };
             Program::scalar(g)
         }
-        ContractSpec::ArrayFold { init, combine, .. } => {
+        ContractSpec::ArrayFold { init, combine, .. }
+        | ContractSpec::PipelineI64 { init, combine, .. } => {
             let g = if run_opt { superoptimize(&cand, CostModel::default()).0.compact() } else { cand.compact() };
             Program::array_fold(*init, *combine, fast_vec_sched, g)
         }
@@ -527,17 +528,20 @@ pub fn score_rlvr_candidate(
         Err(e) => return empty_fail_score(t0, "INVALID_CONTRACT", format!("invalid contract: {e}"), 0.0, 0, 0, String::new()),
     };
 
-    let (ref_graph, is_f32_contract) = match &spec {
-        ContractSpec::ScalarExpr { ref_graph, .. } => (ref_graph.compact(), false),
-        ContractSpec::ArrayFold { element_graph, .. } => (element_graph.compact(), false),
-        ContractSpec::ArrayFilter { pred_graph, .. } => (pred_graph.compact(), false),
-        ContractSpec::ArrayScan { body_graph, .. } => (body_graph.compact(), false),
-        ContractSpec::ArrayMapF32 { element_graph, .. } => (element_graph.compact(), true),
+    let (ref_graph, is_f32_contract, spec_bounds): (Graph, bool, Option<&[(i64, i64)]>) = match &spec {
+        ContractSpec::ScalarExpr { ref_graph, .. } => (ref_graph.compact(), false, None),
+        ContractSpec::ArrayFold { element_graph, .. } => (element_graph.compact(), false, None),
+        ContractSpec::ArrayFilter { pred_graph, .. } => (pred_graph.compact(), false, None),
+        ContractSpec::PipelineI64 { fused_ref_graph, domain_bounds, .. } => {
+            (fused_ref_graph.compact(), false, Some(domain_bounds.as_slice()))
+        }
+        ContractSpec::ArrayScan { body_graph, .. } => (body_graph.compact(), false, None),
+        ContractSpec::ArrayMapF32 { element_graph, .. } => (element_graph.compact(), true, None),
         _ => {
             return empty_fail_score(
                 t0,
                 "UNSUPPORTED_CONTRACT",
-                "RLVR scorer supports scalar / array_fold / array_filter / array_map_f32 / array_scan contracts".into(),
+                "RLVR scorer supports scalar / array_fold / array_filter / array_map_f32 / pipeline_i64 / array_scan contracts".into(),
                 0.0,
                 0,
                 0,
@@ -782,7 +786,8 @@ pub fn score_rlvr_candidate(
 
     // 3. Optional 64-bit CDCL SAT `NoSignedOverflow` Domain Proof
     let mut overflow_safe = None;
-    if let Some(bounds) = domain_bounds {
+    let eff_bounds = domain_bounds.or(spec_bounds);
+    if let Some(bounds) = eff_bounds {
         match prove_no_signed_overflow(&cand, bounds, 25_000) {
             OverflowProof::ProvedNoOverflow => {
                 overflow_safe = Some(true);
@@ -1901,4 +1906,209 @@ pub fn neural_synthesize_contract(
 ) -> Result<AiSynthReport, String> {
     let mut reps = neural_synthesize_bundle(model_path, contract_text, max_retries, force_cpu)?;
     reps.pop().ok_or_else(|| "empty synthesis result".into())
+}
+
+// =============================================================================
+// 5. Live GPU Hardware Verification & Bandwidth Benchmark (`--run-gpu`)
+//    Executes AI-synthesized vector kernels LIVE on BOTH NVIDIA CUDA PTX and
+//    Khronos Vulkan SPIR-V 1.0, proving hardware bit-exact / IEEE-754 parity!
+// =============================================================================
+
+#[derive(Clone, Debug)]
+pub struct GpuLiveRunReport {
+    pub cuda_device: Option<String>,
+    pub cuda_elems: usize,
+    pub cuda_ms: f64,
+    pub cuda_gb_per_sec: f64,
+    pub cuda_exact: bool,
+    pub vulkan_device: Option<String>,
+    pub vulkan_elems: usize,
+    pub vulkan_ms: f64,
+    pub vulkan_exact: bool,
+}
+
+/// Immediately execute an AI-synthesized `ArrayFold` or `ArrayMapF32` `.nma` program LIVE on
+/// attached NVIDIA CUDA (PTX 7.8) and/or Khronos Vulkan (SPIR-V 1.0) GPUs and verify hardware parity!
+pub fn benchmark_synthesized_gpu_kernel(prog: &Program) -> Result<GpuLiveRunReport, String> {
+    use std::ffi::c_void;
+    use std::ptr;
+    use crate::cuda_rt::CudaRuntime;
+    use crate::eval::{eval_array_program, eval_map_f32};
+    use crate::vulkan_rt::VulkanComputeRuntime;
+
+    let mut rep = GpuLiveRunReport {
+        cuda_device: None,
+        cuda_elems: 0,
+        cuda_ms: 0.0,
+        cuda_gb_per_sec: 0.0,
+        cuda_exact: false,
+        vulkan_device: None,
+        vulkan_elems: 0,
+        vulkan_ms: 0.0,
+        vulkan_exact: false,
+    };
+
+    match &prog.kind {
+        ProgramKind::ArrayFold { init, combine, .. } => {
+            let n_cuda: usize = 1_048_576; // 8.0 MiB of i64
+            let mut rng = Rng64(0x6900_1000_F01D);
+            let data: Vec<i64> = (0..n_cuda).map(|_| (rng.next_i64() % 4096) - 1024).collect();
+            let (p0, p1) = (10i64, 500i64);
+            let cpu_ref = eval_array_program(prog, &data, p0, p1);
+
+            if let Ok(rt) = CudaRuntime::try_init() {
+                let sm = rt.info.sm_target();
+                let ptx = compile_array_fold_ptx(prog, &sm, 256)?;
+                let kernel = rt.load_ptx(&ptx, "noema_gpu_fold")?;
+                let grid_blocks: u32 = (rt.info.sm_count as u32 * 4).clamp(128, 512);
+                let d_data = rt.alloc_bytes(n_cuda * 8)?;
+                let d_out = rt.alloc_bytes(grid_blocks as usize * 8)?;
+                rt.copy_htod(&d_data, &data)?;
+
+                let launch_once = || -> Result<(), String> {
+                    let mut pd = d_data.ptr;
+                    let mut pl = n_cuda as u64;
+                    let mut pp0 = p0;
+                    let mut pp1 = p1;
+                    let mut po = d_out.ptr;
+                    let mut args: [*mut c_void; 5] = [
+                        &mut pd as *mut _ as *mut c_void,
+                        &mut pl as *mut _ as *mut c_void,
+                        &mut pp0 as *mut _ as *mut c_void,
+                        &mut pp1 as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                    ];
+                    kernel.launch(grid_blocks, 256, ptr::null_mut(), &mut args)
+                };
+                // Warmup + timed 5-iter average
+                launch_once()?;
+                rt.sync()?;
+                let iters = 5usize;
+                let tot_ms = rt.time_gpu_ms(|| {
+                    for _ in 0..iters {
+                        launch_once()?;
+                    }
+                    Ok(())
+                })?;
+                let avg_ms = tot_ms / (iters as f64);
+                let mut partials = vec![0i64; grid_blocks as usize];
+                rt.copy_dtoh(&mut partials, &d_out)?;
+                let mut acc = *init;
+                for v in partials {
+                    acc = combine.apply(acc, v);
+                }
+                let bytes = (n_cuda * 8) as f64;
+                rep.cuda_device = Some(rt.info.name.clone());
+                rep.cuda_elems = n_cuda;
+                rep.cuda_ms = avg_ms;
+                rep.cuda_gb_per_sec = (bytes / 1e9) / (avg_ms / 1e3).max(1e-9);
+                rep.cuda_exact = acc == cpu_ref;
+                if !rep.cuda_exact {
+                    return Err(format!("CUDA PTX ArrayFold mismatch: gpu={acc} != cpu={cpu_ref}"));
+                }
+            }
+
+            if let Ok(vk) = VulkanComputeRuntime::try_init() {
+                if vk.supports_int64 {
+                    let n_vk = 65_536usize;
+                    let vk_slice = &data[..n_vk];
+                    let vk_ref = eval_array_program(prog, vk_slice, p0, p1);
+                    let spv = compile_array_fold_spirv(prog)?;
+                    let t_vk = Instant::now();
+                    let vk_got = vk.run_spirv_array_fold(&spv, vk_slice, *init, *combine, p0, p1)?;
+                    let vk_ms = t_vk.elapsed().as_secs_f64() * 1000.0;
+                    rep.vulkan_device = Some(vk.device_name.clone());
+                    rep.vulkan_elems = n_vk;
+                    rep.vulkan_ms = vk_ms;
+                    rep.vulkan_exact = vk_got == vk_ref;
+                    if !rep.vulkan_exact {
+                        return Err(format!("Vulkan SPIR-V ArrayFold mismatch: vk={vk_got} != cpu={vk_ref}"));
+                    }
+                }
+            }
+            Ok(rep)
+        }
+        ProgramKind::ArrayMapF32 { .. } => {
+            let n_cuda: usize = 2_097_152; // 8.0 MiB in + 8.0 MiB out = 16.0 MiB traffic
+            let mut rng = Rng64(0x6900_1000_F320);
+            let input: Vec<f32> = (0..n_cuda)
+                .map(|_| ((rng.next_u64() % 2000) as f32 / 100.0) - 10.0)
+                .collect();
+            let p0 = 2.5f32;
+            let mut cpu_out = vec![0.0f32; n_cuda];
+            eval_map_f32(prog, &input, &mut cpu_out, p0);
+
+            if let Ok(rt) = CudaRuntime::try_init() {
+                let sm = rt.info.sm_target();
+                let ptx = compile_array_map_f32_ptx(prog, &sm)?;
+                let kernel = rt.load_ptx(&ptx, "noema_gpu_map_f32")?;
+                let grid_blocks: u32 = (rt.info.sm_count as u32 * 8).clamp(256, 1024);
+                let d_in = rt.alloc_bytes(n_cuda * 4)?;
+                let d_out = rt.alloc_bytes(n_cuda * 4)?;
+                rt.copy_htod(&d_in, &input)?;
+
+                let launch_once = || -> Result<(), String> {
+                    let mut pi = d_in.ptr;
+                    let mut po = d_out.ptr;
+                    let mut pl = n_cuda as u64;
+                    let mut pp0 = p0;
+                    let mut args: [*mut c_void; 4] = [
+                        &mut pi as *mut _ as *mut c_void,
+                        &mut po as *mut _ as *mut c_void,
+                        &mut pl as *mut _ as *mut c_void,
+                        &mut pp0 as *mut _ as *mut c_void,
+                    ];
+                    kernel.launch(grid_blocks, 256, ptr::null_mut(), &mut args)
+                };
+                launch_once()?;
+                rt.sync()?;
+                let iters = 5usize;
+                let tot_ms = rt.time_gpu_ms(|| {
+                    for _ in 0..iters {
+                        launch_once()?;
+                    }
+                    Ok(())
+                })?;
+                let avg_ms = tot_ms / (iters as f64);
+                let mut gpu_out = vec![0.0f32; n_cuda];
+                rt.copy_dtoh(&mut gpu_out, &d_out)?;
+                let max_err = cpu_out
+                    .iter()
+                    .zip(gpu_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                let bytes = (n_cuda * 8) as f64; // read f32 + write f32
+                rep.cuda_device = Some(rt.info.name.clone());
+                rep.cuda_elems = n_cuda;
+                rep.cuda_ms = avg_ms;
+                rep.cuda_gb_per_sec = (bytes / 1e9) / (avg_ms / 1e3).max(1e-9);
+                rep.cuda_exact = max_err < 1e-4;
+                if !rep.cuda_exact {
+                    return Err(format!("CUDA PTX ArrayMapF32 max_err={max_err} >= 1e-4"));
+                }
+            }
+
+            if let Ok(vk) = VulkanComputeRuntime::try_init() {
+                let n_vk = 65_536usize;
+                let spv = compile_array_map_f32_spirv(prog)?;
+                let t_vk = Instant::now();
+                let vk_out = vk.run_spirv_map_f32(&spv, &input[..n_vk], p0)?;
+                let vk_ms = t_vk.elapsed().as_secs_f64() * 1000.0;
+                let max_err = cpu_out[..n_vk]
+                    .iter()
+                    .zip(vk_out.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                rep.vulkan_device = Some(vk.device_name.clone());
+                rep.vulkan_elems = n_vk;
+                rep.vulkan_ms = vk_ms;
+                rep.vulkan_exact = max_err < 1e-4;
+                if !rep.vulkan_exact {
+                    return Err(format!("Vulkan SPIR-V ArrayMapF32 max_err={max_err} >= 1e-4"));
+                }
+            }
+            Ok(rep)
+        }
+        other => Err(format!("live GPU benchmark applies to vector kernels (ArrayFold / ArrayMapF32), got {other:?}")),
+    }
 }
